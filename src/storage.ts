@@ -17,6 +17,29 @@ export async function getNtfyLog(env: Env): Promise<NtfyLogEntry[]> {
   return val ? JSON.parse(val) : [];
 }
 
+export async function getLastAlertPrice(env: Env, slug: string, source: string): Promise<number | null> {
+  const val = await env.PRICE_DATA.get(`meta:lastAlertPrice:${slug}:${source}`);
+  return val ? parseFloat(val) : null;
+}
+
+export async function setLastAlertPrice(env: Env, slug: string, source: string, price: number): Promise<void> {
+  await env.PRICE_DATA.put(`meta:lastAlertPrice:${slug}:${source}`, String(price), { expirationTtl: TTL_SECONDS });
+}
+
+export async function getNtfyQuotaExhausted(env: Env): Promise<boolean> {
+  const val = await env.PRICE_DATA.get("meta:ntfyQuotaExhausted");
+  return val === "true";
+}
+
+export async function setNtfyQuotaExhausted(env: Env): Promise<void> {
+  // Expire right at UTC midnight, when ntfy's daily counter resets, rather
+  // than a fixed duration that could over- or under-shoot the actual reset.
+  const now = new Date();
+  const midnightUTC = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0);
+  const ttlSeconds = Math.max(60, Math.ceil((midnightUTC - now.getTime()) / 1000));
+  await env.PRICE_DATA.put("meta:ntfyQuotaExhausted", "true", { expirationTtl: ttlSeconds });
+}
+
 export async function getWatches(env: Env): Promise<WatchedEvent[]> {
   const val = await env.PRICE_DATA.get("watches");
   return val ? JSON.parse(val) : [];

@@ -1,5 +1,5 @@
 import { Env, WatchedEvent, PriceSnapshot, UserSettings } from "./types";
-import { getLastAlertTime, setLastAlertTime, getSettings, logNtfyAttempt } from "./storage";
+import { getLastAlertTime, setLastAlertTime, getLastAlertPrice, setLastAlertPrice, getSettings, logNtfyAttempt, getNtfyQuotaExhausted, setNtfyQuotaExhausted } from "./storage";
 
 function formatLogTime(d: Date): string {
   const mm = String(d.getMonth() + 1).padStart(2, "0");
@@ -24,7 +24,16 @@ export async function checkAndAlert(
   const settings = await getSettings(env);
   if (!settings.ntfyTopic && settings.alertMethod !== "sms") return;
 
-  // 0/unset = notify on every qualifying scrape. Only suppress repeats if
+  // Only alert when there's actually something new to say — the price
+  // changed since the last alert, not just "still qualifies." This is what
+  // keeps ntfy call volume proportional to real price movement instead of
+  // scaling with scrape frequency × how long a price happens to sit under
+  // target. Not affected by bypassCooldown — a manual recheck that finds
+  // the exact same price still has nothing new to report.
+  const lastPrice = await getLastAlertPrice(env, event.slug, snapshot.source);
+  if (lastPrice !== null && lastPrice === snapshot.minPrice) return;
+
+  // 0/unset = notify on every price change. Only suppress repeats if
   // the user has explicitly set a cooldown window, and never suppress a
   // manually-triggered scrape — the user is actively checking right now.
   const cooldownMs = (settings.alertCooldownMinutes ?? 0) * 60 * 1000;
@@ -75,6 +84,7 @@ export async function checkAndAlert(
   }
 
   await setLastAlertTime(env, event.slug, snapshot.source);
+  await setLastAlertPrice(env, event.slug, snapshot.source, snapshot.minPrice);
   console.log(`Alert sent: ${event.slug} at $${snapshot.minPrice}`);
 }
 
@@ -146,6 +156,16 @@ export async function notifyScrapeIssue(
 }
 
 async function sendNtfy(env: Env, logSlug: string, topic: string, token: string | undefined, title: string, body: string, url: string, priority: string): Promise<boolean> {
+  // Circuit breaker: once ntfy tells us the daily quota is exhausted, that's
+  // a hard cap for the rest of the day — every subsequent attempt would
+  // just fail the same way. Skip the network call entirely instead of
+  // burning more of tomorrow's goodwill (and today's already-spent quota)
+  // on calls we know will be rejected.
+  if (await getNtfyQuotaExhausted(env)) {
+    await logNtfyAttempt(env, { time: formatLogTime(new Date()), slug: logSlug, attempt: 0, maxAttempts: 0, httpStatus: 429, success: false, reason: "Skipped — daily quota already known exhausted" });
+    return false;
+  }
+
   const headers: Record<string, string> = {
     Title: title,
     Priority: priority,
@@ -168,8 +188,18 @@ async function sendNtfy(env: Env, logSlug: string, topic: string, token: string 
       return true;
     }
     const respBody = await res.text().catch(() => "");
+    let errCode: number | undefined;
+    try { errCode = JSON.parse(respBody).code; } catch {}
     console.error(`ntfy error: ${res.status} (attempt ${attempt}/${MAX_ATTEMPTS}) hasToken=${!!token} body=${respBody}`);
     await logNtfyAttempt(env, { time: formatLogTime(new Date()), slug: logSlug, attempt, maxAttempts: MAX_ATTEMPTS, httpStatus: res.status, success: false, reason: respBody.slice(0, 200) });
+
+    // code 42908 = daily quota reached — a hard cap, not a short burst
+    // window, so retrying seconds later can't succeed. Trip the breaker
+    // and stop immediately instead of spending 2 more attempts on it.
+    if (errCode === 42908) {
+      await setNtfyQuotaExhausted(env);
+      return false;
+    }
     if (res.status !== 429 || attempt === MAX_ATTEMPTS) return false;
     await new Promise((r) => setTimeout(r, 2000 * attempt));
   }

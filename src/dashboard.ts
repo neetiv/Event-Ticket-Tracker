@@ -775,10 +775,11 @@ function renderSettingsView(container) {
       body.innerHTML = '<div style="max-height:400px;overflow-y:auto">'+data.log.map(e => {
         const color = e.success ? '#6a9e6f' : '#a13d4c';
         const statusText = e.success ? 'Sent' : 'Failed ('+e.httpStatus+')';
+        const attemptText = e.maxAttempts === 0 ? 'skipped' : 'attempt '+e.attempt+'/'+e.maxAttempts;
         return '<div style="display:flex;gap:8px;padding:6px 0;border-bottom:1px solid #e6dced;font-size:.75rem;align-items:center">'+
           '<div style="color:#8a7699;white-space:nowrap">'+e.time+'</div>'+
           '<div style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+e.slug+'</div>'+
-          '<div style="color:#8a7699;white-space:nowrap">attempt '+e.attempt+'/'+e.maxAttempts+'</div>'+
+          '<div style="color:#8a7699;white-space:nowrap">'+attemptText+'</div>'+
           '<div style="color:'+color+';font-weight:600;white-space:nowrap">'+statusText+'</div>'+
         '</div>'+
         (e.reason ? '<div style="font-size:.68rem;color:#c4b5cc;margin:-2px 0 4px">'+e.reason+'</div>' : '');
