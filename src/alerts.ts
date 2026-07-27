@@ -13,6 +13,7 @@ function formatLogTime(d: Date): string {
 
 export async function checkAndAlert(
   env: Env,
+  token: string,
   event: WatchedEvent,
   snapshot: PriceSnapshot,
   bypassCooldown = false
@@ -21,7 +22,7 @@ export async function checkAndAlert(
   if (snapshot.minPrice === null) return;
   if (snapshot.minPrice > event.maxPrice) return;
 
-  const settings = await getSettings(env);
+  const settings = await getSettings(env, token);
   if (!settings.ntfyTopic && settings.alertMethod !== "sms") return;
 
   // Only alert when there's actually something new to say — the price
@@ -30,7 +31,7 @@ export async function checkAndAlert(
   // scaling with scrape frequency × how long a price happens to sit under
   // target. Not affected by bypassCooldown — a manual recheck that finds
   // the exact same price still has nothing new to report.
-  const lastPrice = await getLastAlertPrice(env, event.slug, snapshot.source);
+  const lastPrice = await getLastAlertPrice(env, token, event.slug, snapshot.source);
   if (lastPrice !== null && lastPrice === snapshot.minPrice) return;
 
   // 0/unset = notify on every price change. Only suppress repeats if
@@ -38,7 +39,7 @@ export async function checkAndAlert(
   // manually-triggered scrape — the user is actively checking right now.
   const cooldownMs = (settings.alertCooldownMinutes ?? 0) * 60 * 1000;
   if (cooldownMs > 0 && !bypassCooldown) {
-    const lastAlert = await getLastAlertTime(env, event.slug, snapshot.source);
+    const lastAlert = await getLastAlertTime(env, token, event.slug, snapshot.source);
     if (lastAlert && Date.now() - lastAlert < cooldownMs) return;
   }
 
@@ -68,7 +69,7 @@ export async function checkAndAlert(
   const method = settings.alertMethod || "ntfy";
   const results = await Promise.all([
     (method === "ntfy" || method === "both") && settings.ntfyTopic
-      ? sendNtfy(env, event.slug, settings.ntfyTopic, env.NTFY_TOKEN, title, body, snapshot.url, snapshot.minPrice <= event.maxPrice * 0.85 ? "urgent" : "high")
+      ? sendNtfy(env, token, event.slug, settings.ntfyTopic, env.NTFY_TOKEN, title, body, snapshot.url, snapshot.minPrice <= event.maxPrice * 0.85 ? "urgent" : "high")
       : null,
     (method === "sms" || method === "both") && settings.smsGatewayEmail
       ? sendSms(settings.smsGatewayEmail, title, snapshot.url)
@@ -83,13 +84,14 @@ export async function checkAndAlert(
     return;
   }
 
-  await setLastAlertTime(env, event.slug, snapshot.source);
-  await setLastAlertPrice(env, event.slug, snapshot.source, snapshot.minPrice);
+  await setLastAlertTime(env, token, event.slug, snapshot.source);
+  await setLastAlertPrice(env, token, event.slug, snapshot.source, snapshot.minPrice);
   console.log(`Alert sent: ${event.slug} at $${snapshot.minPrice}`);
 }
 
 export async function notifyNewEvents(
   env: Env,
+  token: string,
   settings: UserSettings,
   city: string,
   category: string,
@@ -116,7 +118,7 @@ export async function notifyNewEvents(
   const method = settings.alertMethod || "ntfy";
   await Promise.all([
     (method === "ntfy" || method === "both") && settings.ntfyTopic
-      ? sendNtfy(env, `city-watch:${city}:${category}`, settings.ntfyTopic, env.NTFY_TOKEN, title, body, clickUrl, "default")
+      ? sendNtfy(env, token, `city-watch:${city}:${category}`, settings.ntfyTopic, env.NTFY_TOKEN, title, body, clickUrl, "default")
       : Promise.resolve(),
     (method === "sms" || method === "both") && settings.smsGatewayEmail
       ? sendSms(settings.smsGatewayEmail, title, clickUrl)
@@ -128,6 +130,7 @@ export async function notifyNewEvents(
 
 export async function notifyScrapeIssue(
   env: Env,
+  token: string,
   settings: UserSettings,
   event: WatchedEvent,
   recovered: boolean
@@ -147,7 +150,7 @@ export async function notifyScrapeIssue(
   const method = settings.alertMethod || "ntfy";
   await Promise.all([
     (method === "ntfy" || method === "both") && settings.ntfyTopic
-      ? sendNtfy(env, `scrape-status:${event.slug}`, settings.ntfyTopic, env.NTFY_TOKEN, title, body, event.url, "default")
+      ? sendNtfy(env, token, `scrape-status:${event.slug}`, settings.ntfyTopic, env.NTFY_TOKEN, title, body, event.url, "default")
       : Promise.resolve(),
     (method === "sms" || method === "both") && settings.smsGatewayEmail
       ? sendSms(settings.smsGatewayEmail, title, event.url)
@@ -155,14 +158,44 @@ export async function notifyScrapeIssue(
   ]);
 }
 
-async function sendNtfy(env: Env, logSlug: string, topic: string, token: string | undefined, title: string, body: string, url: string, priority: string): Promise<boolean> {
+export async function sendRecoveryEmail(env: Env, email: string, accountToken: string, dashboardUrl: string): Promise<boolean> {
+  if (!env.RESEND_API_KEY) {
+    console.error("Cannot send recovery email: RESEND_API_KEY not configured");
+    return false;
+  }
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: "Event Ticket Tracker <onboarding@resend.dev>",
+        to: [email],
+        subject: "Your Event Ticket Tracker access link",
+        html: `<p>Here's your account link:</p><p><a href="${dashboardUrl}">${dashboardUrl}</a></p><p>Your account number is <strong>${accountToken}</strong>. Bookmark the link above to get back in any time.</p>`,
+      }),
+    });
+    if (!res.ok) {
+      console.error(`Resend error: ${res.status} ${await res.text().catch(() => "")}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error(`Resend request failed: ${(err as Error).message}`);
+    return false;
+  }
+}
+
+async function sendNtfy(env: Env, accountToken: string, logSlug: string, topic: string, ntfyAuthToken: string | undefined, title: string, body: string, url: string, priority: string): Promise<boolean> {
   // Circuit breaker: once ntfy tells us the daily quota is exhausted, that's
   // a hard cap for the rest of the day — every subsequent attempt would
   // just fail the same way. Skip the network call entirely instead of
   // burning more of tomorrow's goodwill (and today's already-spent quota)
   // on calls we know will be rejected.
-  if (await getNtfyQuotaExhausted(env)) {
-    await logNtfyAttempt(env, { time: formatLogTime(new Date()), slug: logSlug, attempt: 0, maxAttempts: 0, httpStatus: 429, success: false, reason: "Skipped — daily quota already known exhausted" });
+  if (await getNtfyQuotaExhausted(env, accountToken)) {
+    await logNtfyAttempt(env, accountToken, { time: formatLogTime(new Date()), slug: logSlug, attempt: 0, maxAttempts: 0, httpStatus: 429, success: false, reason: "Skipped — daily quota already known exhausted" });
     return false;
   }
 
@@ -172,7 +205,7 @@ async function sendNtfy(env: Env, logSlug: string, topic: string, token: string 
     Tags: "ticket",
     Click: url,
   };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  if (ntfyAuthToken) headers["Authorization"] = `Bearer ${ntfyAuthToken}`;
 
   // ntfy.sh's public server rate-limits anonymous publishers, and that
   // limit is IP-based — Cloudflare Workers share egress IPs across every
@@ -184,20 +217,20 @@ async function sendNtfy(env: Env, logSlug: string, topic: string, token: string 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const res = await fetch(`https://ntfy.sh/${topic}`, { method: "POST", headers, body });
     if (res.ok) {
-      await logNtfyAttempt(env, { time: formatLogTime(new Date()), slug: logSlug, attempt, maxAttempts: MAX_ATTEMPTS, httpStatus: res.status, success: true });
+      await logNtfyAttempt(env, accountToken, { time: formatLogTime(new Date()), slug: logSlug, attempt, maxAttempts: MAX_ATTEMPTS, httpStatus: res.status, success: true });
       return true;
     }
     const respBody = await res.text().catch(() => "");
     let errCode: number | undefined;
     try { errCode = JSON.parse(respBody).code; } catch {}
-    console.error(`ntfy error: ${res.status} (attempt ${attempt}/${MAX_ATTEMPTS}) hasToken=${!!token} body=${respBody}`);
-    await logNtfyAttempt(env, { time: formatLogTime(new Date()), slug: logSlug, attempt, maxAttempts: MAX_ATTEMPTS, httpStatus: res.status, success: false, reason: respBody.slice(0, 200) });
+    console.error(`ntfy error: ${res.status} (attempt ${attempt}/${MAX_ATTEMPTS}) hasToken=${!!ntfyAuthToken} body=${respBody}`);
+    await logNtfyAttempt(env, accountToken, { time: formatLogTime(new Date()), slug: logSlug, attempt, maxAttempts: MAX_ATTEMPTS, httpStatus: res.status, success: false, reason: respBody.slice(0, 200) });
 
     // code 42908 = daily quota reached — a hard cap, not a short burst
     // window, so retrying seconds later can't succeed. Trip the breaker
     // and stop immediately instead of spending 2 more attempts on it.
     if (errCode === 42908) {
-      await setNtfyQuotaExhausted(env);
+      await setNtfyQuotaExhausted(env, accountToken);
       return false;
     }
     if (res.status !== 429 || attempt === MAX_ATTEMPTS) return false;

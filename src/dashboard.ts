@@ -1,12 +1,12 @@
-import { Env, PriceSnapshot } from "./types";
+import { Env, PriceSnapshot, Account } from "./types";
 import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked } from "./storage";
 
 const SOURCES = ["get-in"];
 const SOURCE_LABELS: Record<string, string> = { "get-in": "Resale Get-In" };
 
-export async function renderDashboard(env: Env): Promise<Response> {
-  const watches = await getWatches(env);
-  const settings = await getSettings(env);
+export async function renderDashboard(env: Env, token: string, account: Account): Promise<Response> {
+  const watches = await getWatches(env, token);
+  const settings = await getSettings(env, token);
 
   const watchData = await Promise.all(
     watches.map(async (event) => {
@@ -14,32 +14,150 @@ export async function renderDashboard(env: Env): Promise<Response> {
       await Promise.all(
         SOURCES.map(async (source) => {
           const [latest, lastCheck, history] = await Promise.all([
-            getLatestPrice(env, event.slug, source),
-            getLastCheck(env, event.slug, source),
-            getPriceHistory(env, event.slug, source),
+            getLatestPrice(env, token, event.slug, source),
+            getLastCheck(env, token, event.slug, source),
+            getPriceHistory(env, token, event.slug, source),
           ]);
           sources[source] = { latest, lastCheck, history };
         })
       );
-      const scrapeBlocked = await getScrapeBlocked(env, event.slug);
+      const scrapeBlocked = await getScrapeBlocked(env, token, event.slug);
       return { ...event, sources, scrapeBlocked };
     })
   );
 
-  return new Response(buildHtml(watchData, settings), {
+  return new Response(buildHtml(watchData, settings, account), {
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
 }
 
-export async function handleApiPrices(env: Env, slug: string): Promise<Response> {
+export async function handleApiPrices(env: Env, token: string, slug: string): Promise<Response> {
   const result: Record<string, PriceSnapshot[]> = {};
-  await Promise.all(SOURCES.map(async (s) => { result[s] = await getPriceHistory(env, slug, s); }));
+  await Promise.all(SOURCES.map(async (s) => { result[s] = await getPriceHistory(env, token, slug, s); }));
   return new Response(JSON.stringify(result), {
     headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=60" },
   });
 }
 
-function buildHtml(watchData: any[], settings: any): string {
+export function renderLanding(): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌼</text></svg>">
+  <title>Event Ticket Tracker</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,700;0,900;1,700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:'Inter',system-ui,-apple-system,sans-serif;background-color:#e4dae9;color:#3a2d4f;padding:16px;min-height:100vh;display:flex;align-items:center;justify-content:center}
+    .card{background:rgba(255,255,255,.9);backdrop-filter:blur(8px);border:1px solid #e6dced;border-radius:16px;padding:32px;max-width:420px;width:100%;text-align:center}
+    h1{font-family:'Playfair Display',serif;font-size:1.9rem;font-weight:900;margin-bottom:6px}
+    h1 .grad{background:linear-gradient(135deg,#7a4d9e,#c47a9e);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+    p{color:#8a7699;font-size:.85rem;margin-bottom:20px}
+    input{background:#f8f4fb;border:1px solid #e6dced;color:#3a2d4f;border-radius:8px;padding:10px 12px;font-size:.9rem;width:100%;margin-bottom:10px}
+    input:focus{outline:none;border-color:#9b72b0}
+    button{width:100%;padding:11px;border-radius:20px;border:none;font-size:.9rem;font-weight:600;cursor:pointer;background:#9b72b0;color:#fff}
+    button:hover{background:#8a5fa0}
+    button:disabled{opacity:.6;cursor:default}
+    a{color:#9b72b0;text-decoration:none;font-size:.82rem}
+    a:hover{text-decoration:underline}
+    .status{font-size:.78rem;color:#c45c6e;margin-top:8px;min-height:1em}
+    .footer-link{margin-top:16px}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>&#127804; <span class="grad">Event Ticket Tracker</span></h1>
+    <p>Track resale ticket prices and get notified when they drop.</p>
+    <input type="email" id="email" placeholder="you@example.com">
+    <button id="start">Get Started</button>
+    <div class="status" id="status"></div>
+    <div class="footer-link"><a href="/recover">Already have an account? Recover access</a></div>
+  </div>
+  <script>
+    document.getElementById('start').addEventListener('click', async () => {
+      const email = document.getElementById('email').value.trim();
+      const btn = document.getElementById('start');
+      const status = document.getElementById('status');
+      if (!email) { status.textContent = 'Enter your email.'; return; }
+      btn.disabled = true;
+      btn.textContent = 'Setting up...';
+      try {
+        const res = await fetch('/api/signup', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({email})});
+        const data = await res.json();
+        if (data.ok) { location.href = data.url; return; }
+        status.textContent = data.error || 'Something went wrong.';
+      } catch(e) { status.textContent = 'Something went wrong.'; }
+      btn.disabled = false;
+      btn.textContent = 'Get Started';
+    });
+    document.getElementById('email').addEventListener('keydown', e => { if (e.key==='Enter') document.getElementById('start').click(); });
+  </script>
+</body>
+</html>`;
+}
+
+export function renderRecovery(): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌼</text></svg>">
+  <title>Recover Access — Event Ticket Tracker</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,700;0,900;1,700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:'Inter',system-ui,-apple-system,sans-serif;background-color:#e4dae9;color:#3a2d4f;padding:16px;min-height:100vh;display:flex;align-items:center;justify-content:center}
+    .card{background:rgba(255,255,255,.9);backdrop-filter:blur(8px);border:1px solid #e6dced;border-radius:16px;padding:32px;max-width:420px;width:100%;text-align:center}
+    h1{font-family:'Playfair Display',serif;font-size:1.5rem;font-weight:700;margin-bottom:6px;color:#5a3d7a}
+    p{color:#8a7699;font-size:.85rem;margin-bottom:20px}
+    input{background:#f8f4fb;border:1px solid #e6dced;color:#3a2d4f;border-radius:8px;padding:10px 12px;font-size:.9rem;width:100%;margin-bottom:10px}
+    input:focus{outline:none;border-color:#9b72b0}
+    button{width:100%;padding:11px;border-radius:20px;border:none;font-size:.9rem;font-weight:600;cursor:pointer;background:#9b72b0;color:#fff}
+    button:hover{background:#8a5fa0}
+    button:disabled{opacity:.6;cursor:default}
+    a{color:#9b72b0;text-decoration:none;font-size:.82rem}
+    a:hover{text-decoration:underline}
+    .status{font-size:.78rem;color:#6a9e6f;margin-top:8px;min-height:1em}
+    .footer-link{margin-top:16px}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>&#127804; Recover Access</h1>
+    <p>Enter the email you signed up with and we'll send your link.</p>
+    <input type="email" id="email" placeholder="you@example.com">
+    <button id="send">Send My Link</button>
+    <div class="status" id="status"></div>
+    <div class="footer-link"><a href="/">Back to sign in</a></div>
+  </div>
+  <script>
+    document.getElementById('send').addEventListener('click', async () => {
+      const email = document.getElementById('email').value.trim();
+      const btn = document.getElementById('send');
+      const status = document.getElementById('status');
+      if (!email) { status.textContent = 'Enter your email.'; return; }
+      btn.disabled = true;
+      btn.textContent = 'Sending...';
+      try {
+        const res = await fetch('/api/recover', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({email})});
+        const data = await res.json();
+        status.textContent = data.message || 'If that email has an account, a link is on its way.';
+      } catch(e) { status.textContent = 'Something went wrong.'; }
+      btn.disabled = false;
+      btn.textContent = 'Send My Link';
+    });
+    document.getElementById('email').addEventListener('keydown', e => { if (e.key==='Enter') document.getElementById('send').click(); });
+  </script>
+</body>
+</html>`;
+}
+
+function buildHtml(watchData: any[], settings: any, account: Account): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -142,6 +260,7 @@ function buildHtml(watchData: any[], settings: any): string {
 <script>
 const WATCHES = ${JSON.stringify(watchData)};
 const SETTINGS = ${JSON.stringify(settings)};
+const ACCOUNT = ${JSON.stringify(account)};
 const SOURCE_LABELS = ${JSON.stringify(SOURCE_LABELS)};
 let activeView = '_search';
 let chart = null;
@@ -617,6 +736,20 @@ function renderSettingsView(container) {
   const si = SETTINGS.scrapeIntervalMinutes || 60;
   const ac = SETTINGS.alertCooldownMinutes || 0;
   container.innerHTML =
+    '<h2>&#127800; Your Account</h2>'+
+    '<div class="panel">'+
+      '<div class="form-group" style="margin-bottom:10px"><label>Account Number</label>'+
+        '<div style="font-size:1.3rem;font-weight:700;letter-spacing:.05em;color:#5a3d7a">'+ACCOUNT.token+'</div></div>'+
+      '<div class="form-group" style="margin-bottom:10px"><label>Your Link</label>'+
+        '<div style="display:flex;gap:6px;align-items:center">'+
+          '<input type="text" readonly value="'+location.origin+'/u/'+ACCOUNT.token+'" style="font-size:.8rem" id="acctLink">'+
+          '<button class="btn btn-mint btn-sm" id="copyLink">Copy</button>'+
+        '</div>'+
+        '<div class="card-sub" style="margin-top:4px">Bookmark this link, or if you\\'re on this browser it\\'ll remember you automatically. Lost it? Use <a href="/recover">Recover Access</a>.</div></div>'+
+      '<div class="form-group"><label>Notification Topic</label>'+
+        '<div style="font-size:.8rem;color:#8a7699;font-family:monospace">'+ACCOUNT.ntfyTopic+'</div>'+
+        '<div class="card-sub" style="margin-top:4px">Auto-generated for your account &mdash; install the <a href="https://ntfy.sh" target="_blank">ntfy app</a> and subscribe to this exact topic name to get alerts.</div></div>'+
+    '</div>'+
     '<h2>&#127800; Notification Settings</h2>'+
     '<div class="panel">'+
       '<div class="form-group" style="margin-bottom:12px"><label>Alert Method</label>'+
@@ -642,9 +775,6 @@ function renderSettingsView(container) {
           '<option value="360"'+(si===360?' selected':'')+'>Every 6 hours</option>'+
         '</select>'+
         '<div class="card-sub" style="margin-top:4px">GitHub Actions checks every 15 min and skips runs that are not due yet. Increase frequency as event date gets closer.</div></div>'+
-      '<div id="ntfySettings"'+(curMethod==='sms'?' class="hidden"':'')+'>'+
-        '<div class="form-group" style="margin-bottom:10px"><label>ntfy Topic</label><input type="text" id="sNtfy" value="'+(SETTINGS.ntfyTopic||'')+'" placeholder="my-ticket-alerts">'+
-          '<div class="card-sub" style="margin-top:4px">Install <a href="https://ntfy.sh" target="_blank">ntfy app</a> and subscribe to this topic.</div></div></div>'+
       '<div id="smsSettings"'+(curMethod==='ntfy'?' class="hidden"':'')+'>'+
         '<div class="form-group" style="margin-bottom:10px"><label>SMS Gateway Email</label><input type="text" id="sSms" value="'+(SETTINGS.smsGatewayEmail||'')+'" placeholder="2065551234@tmomail.net">'+
           '<div class="card-sub" style="margin-top:4px">Your 10-digit number + carrier domain. Find yours:<br>'+
@@ -731,12 +861,16 @@ function renderSettingsView(container) {
   });
 
   document.getElementById('sMethod').addEventListener('change', function() {
-    document.getElementById('ntfySettings').classList.toggle('hidden', this.value==='sms');
     document.getElementById('smsSettings').classList.toggle('hidden', this.value==='ntfy');
+  });
+  document.getElementById('copyLink').addEventListener('click', () => {
+    const input = document.getElementById('acctLink');
+    input.select();
+    navigator.clipboard?.writeText(input.value);
   });
   document.getElementById('saveSettings').addEventListener('click', async () => {
     const method = document.getElementById('sMethod').value;
-    const s = {alertMethod:method, ntfyTopic:document.getElementById('sNtfy').value.trim(), smsGatewayEmail:document.getElementById('sSms').value.trim()||undefined, cityWatches, scrapeIntervalMinutes:parseInt(document.getElementById('sScrapeInterval').value), alertCooldownMinutes:parseInt(document.getElementById('sAlertCooldown').value)};
+    const s = {alertMethod:method, ntfyTopic:ACCOUNT.ntfyTopic, smsGatewayEmail:document.getElementById('sSms').value.trim()||undefined, cityWatches, scrapeIntervalMinutes:parseInt(document.getElementById('sScrapeInterval').value), alertCooldownMinutes:parseInt(document.getElementById('sAlertCooldown').value)};
     await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(s)});
     alert('Settings saved!');
   });

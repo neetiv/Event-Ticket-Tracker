@@ -46,11 +46,20 @@ export interface NtfyLogEntry {
   reason?: string;
 }
 
+export interface Account {
+  token: string; // 5-digit numeric, e.g. "48291"
+  email: string;
+  ntfyTopic: string;
+  createdAt: string;
+}
+
 export interface Env {
   PRICE_DATA: KVNamespace;
   TICKETMASTER_API_KEY: string;
   NTFY_TOPIC: string;
   NTFY_TOKEN?: string;
   GITHUB_PAT?: string;
+  RESEND_API_KEY?: string;
+  SCRAPER_SECRET?: string;
   DRY_RUN: string;
 }

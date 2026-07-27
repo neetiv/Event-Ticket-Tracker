@@ -1,97 +1,166 @@
-import { Env, PriceSnapshot, WatchedEvent, UserSettings, NtfyLogEntry } from "./types";
+import { Env, PriceSnapshot, WatchedEvent, UserSettings, NtfyLogEntry, Account } from "./types";
 
 const TTL_SECONDS = 90 * 24 * 60 * 60;
-const NTFY_LOG_KEY = "log:ntfy";
 const NTFY_LOG_MAX = 300;
+const TOKEN_DIGITS = 5;
+const ALL_ACCOUNTS_KEY = "accounts:all";
 
-export async function logNtfyAttempt(env: Env, entry: NtfyLogEntry): Promise<void> {
-  const existing = await env.PRICE_DATA.get(NTFY_LOG_KEY);
+function randomDigits(n: number): string {
+  const bytes = crypto.getRandomValues(new Uint32Array(1))[0];
+  return String(bytes % 10 ** n).padStart(n, "0");
+}
+
+function randomHex(n: number): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(n));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ============== ACCOUNTS ==============
+
+export async function createAccount(env: Env, email: string): Promise<Account> {
+  let token = "";
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const candidate = randomDigits(TOKEN_DIGITS);
+    const existing = await env.PRICE_DATA.get(`account:${candidate}`);
+    if (!existing) { token = candidate; break; }
+  }
+  if (!token) throw new Error("Could not allocate a unique account token");
+
+  const account: Account = {
+    token,
+    email,
+    // Random and independent of the short account token — ntfy topics act
+    // as bearer credentials (anyone who knows the name can subscribe), so
+    // this needs its own, much larger, unguessable namespace.
+    ntfyTopic: `ticket-${randomHex(16)}`,
+    createdAt: new Date().toISOString(),
+  };
+
+  await Promise.all([
+    env.PRICE_DATA.put(`account:${token}`, JSON.stringify(account)),
+    env.PRICE_DATA.put(`email:${email.toLowerCase()}`, token),
+    saveSettings(env, token, { alertMethod: "ntfy", ntfyTopic: account.ntfyTopic }),
+    appendAccountIndex(env, token),
+  ]);
+
+  return account;
+}
+
+async function appendAccountIndex(env: Env, token: string): Promise<void> {
+  const existing = await env.PRICE_DATA.get(ALL_ACCOUNTS_KEY);
+  const tokens: string[] = existing ? JSON.parse(existing) : [];
+  if (!tokens.includes(token)) tokens.push(token);
+  await env.PRICE_DATA.put(ALL_ACCOUNTS_KEY, JSON.stringify(tokens));
+}
+
+export async function getAccountByToken(env: Env, token: string): Promise<Account | null> {
+  const val = await env.PRICE_DATA.get(`account:${token}`);
+  return val ? JSON.parse(val) : null;
+}
+
+export async function getAccountByEmail(env: Env, email: string): Promise<Account | null> {
+  const token = await env.PRICE_DATA.get(`email:${email.toLowerCase()}`);
+  if (!token) return null;
+  return getAccountByToken(env, token);
+}
+
+export async function getAllAccountTokens(env: Env): Promise<string[]> {
+  const existing = await env.PRICE_DATA.get(ALL_ACCOUNTS_KEY);
+  return existing ? JSON.parse(existing) : [];
+}
+
+// ============== PER-ACCOUNT DATA (all keys scoped under u:{token}:...) ==============
+
+export async function logNtfyAttempt(env: Env, token: string, entry: NtfyLogEntry): Promise<void> {
+  const key = `u:${token}:log:ntfy`;
+  const existing = await env.PRICE_DATA.get(key);
   const log: NtfyLogEntry[] = existing ? JSON.parse(existing) : [];
   log.push(entry);
   const trimmed = log.length > NTFY_LOG_MAX ? log.slice(-NTFY_LOG_MAX) : log;
-  await env.PRICE_DATA.put(NTFY_LOG_KEY, JSON.stringify(trimmed), { expirationTtl: TTL_SECONDS });
+  await env.PRICE_DATA.put(key, JSON.stringify(trimmed), { expirationTtl: TTL_SECONDS });
 }
 
-export async function getNtfyLog(env: Env): Promise<NtfyLogEntry[]> {
-  const val = await env.PRICE_DATA.get(NTFY_LOG_KEY);
+export async function getNtfyLog(env: Env, token: string): Promise<NtfyLogEntry[]> {
+  const val = await env.PRICE_DATA.get(`u:${token}:log:ntfy`);
   return val ? JSON.parse(val) : [];
 }
 
-export async function getLastAlertPrice(env: Env, slug: string, source: string): Promise<number | null> {
-  const val = await env.PRICE_DATA.get(`meta:lastAlertPrice:${slug}:${source}`);
+export async function getLastAlertPrice(env: Env, token: string, slug: string, source: string): Promise<number | null> {
+  const val = await env.PRICE_DATA.get(`u:${token}:meta:lastAlertPrice:${slug}:${source}`);
   return val ? parseFloat(val) : null;
 }
 
-export async function setLastAlertPrice(env: Env, slug: string, source: string, price: number): Promise<void> {
-  await env.PRICE_DATA.put(`meta:lastAlertPrice:${slug}:${source}`, String(price), { expirationTtl: TTL_SECONDS });
+export async function setLastAlertPrice(env: Env, token: string, slug: string, source: string, price: number): Promise<void> {
+  await env.PRICE_DATA.put(`u:${token}:meta:lastAlertPrice:${slug}:${source}`, String(price), { expirationTtl: TTL_SECONDS });
 }
 
-export async function getNtfyQuotaExhausted(env: Env): Promise<boolean> {
-  const val = await env.PRICE_DATA.get("meta:ntfyQuotaExhausted");
+export async function getNtfyQuotaExhausted(env: Env, token: string): Promise<boolean> {
+  const val = await env.PRICE_DATA.get(`u:${token}:meta:ntfyQuotaExhausted`);
   return val === "true";
 }
 
-export async function setNtfyQuotaExhausted(env: Env): Promise<void> {
+export async function setNtfyQuotaExhausted(env: Env, token: string): Promise<void> {
   // Expire right at UTC midnight, when ntfy's daily counter resets, rather
   // than a fixed duration that could over- or under-shoot the actual reset.
   const now = new Date();
   const midnightUTC = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0);
   const ttlSeconds = Math.max(60, Math.ceil((midnightUTC - now.getTime()) / 1000));
-  await env.PRICE_DATA.put("meta:ntfyQuotaExhausted", "true", { expirationTtl: ttlSeconds });
+  await env.PRICE_DATA.put(`u:${token}:meta:ntfyQuotaExhausted`, "true", { expirationTtl: ttlSeconds });
 }
 
-export async function getWatches(env: Env): Promise<WatchedEvent[]> {
-  const val = await env.PRICE_DATA.get("watches");
+export async function getWatches(env: Env, token: string): Promise<WatchedEvent[]> {
+  const val = await env.PRICE_DATA.get(`u:${token}:watches`);
   return val ? JSON.parse(val) : [];
 }
 
-export async function saveWatches(env: Env, watches: WatchedEvent[]): Promise<void> {
-  await env.PRICE_DATA.put("watches", JSON.stringify(watches));
+export async function saveWatches(env: Env, token: string, watches: WatchedEvent[]): Promise<void> {
+  await env.PRICE_DATA.put(`u:${token}:watches`, JSON.stringify(watches));
 }
 
-export async function addWatch(env: Env, event: WatchedEvent): Promise<void> {
-  const watches = await getWatches(env);
+export async function addWatch(env: Env, token: string, event: WatchedEvent): Promise<void> {
+  const watches = await getWatches(env, token);
   const idx = watches.findIndex((w) => w.slug === event.slug);
   if (idx >= 0) watches[idx] = event;
   else watches.push(event);
-  await saveWatches(env, watches);
+  await saveWatches(env, token, watches);
 }
 
-export async function removeWatch(env: Env, slug: string): Promise<void> {
-  const watches = await getWatches(env);
-  await saveWatches(env, watches.filter((w) => w.slug !== slug));
+export async function removeWatch(env: Env, token: string, slug: string): Promise<void> {
+  const watches = await getWatches(env, token);
+  await saveWatches(env, token, watches.filter((w) => w.slug !== slug));
 }
 
-export async function getSettings(env: Env): Promise<UserSettings> {
-  const val = await env.PRICE_DATA.get("settings");
+export async function getSettings(env: Env, token: string): Promise<UserSettings> {
+  const val = await env.PRICE_DATA.get(`u:${token}:settings`);
   if (val) {
     const parsed = JSON.parse(val);
     if (!parsed.alertMethod) parsed.alertMethod = "ntfy";
     return parsed;
   }
-  return { alertMethod: "ntfy", ntfyTopic: env.NTFY_TOPIC || "ticket-tracker" };
+  return { alertMethod: "ntfy", ntfyTopic: "" };
 }
 
-export async function saveSettings(env: Env, settings: UserSettings): Promise<void> {
-  await env.PRICE_DATA.put("settings", JSON.stringify(settings));
+export async function saveSettings(env: Env, token: string, settings: UserSettings): Promise<void> {
+  await env.PRICE_DATA.put(`u:${token}:settings`, JSON.stringify(settings));
 }
 
-export async function savePrice(env: Env, snapshot: PriceSnapshot): Promise<void> {
+export async function savePrice(env: Env, token: string, snapshot: PriceSnapshot): Promise<void> {
   if (snapshot.minPrice === null) return;
   const kv = env.PRICE_DATA;
   const { matchSlug, source, timestamp } = snapshot;
   const json = JSON.stringify(snapshot);
+  const prefix = `u:${token}`;
 
   await Promise.all([
-    kv.put(`prices:${matchSlug}:${source}:${timestamp}`, json, { expirationTtl: TTL_SECONDS }),
-    kv.put(`latest:${matchSlug}:${source}`, json, { expirationTtl: TTL_SECONDS }),
-    kv.put(`meta:lastCheck:${matchSlug}:${source}`, new Date(timestamp).toISOString(), { expirationTtl: TTL_SECONDS }),
-    appendTimestamp(kv, matchSlug, source, timestamp),
+    kv.put(`${prefix}:prices:${matchSlug}:${source}:${timestamp}`, json, { expirationTtl: TTL_SECONDS }),
+    kv.put(`${prefix}:latest:${matchSlug}:${source}`, json, { expirationTtl: TTL_SECONDS }),
+    kv.put(`${prefix}:meta:lastCheck:${matchSlug}:${source}`, new Date(timestamp).toISOString(), { expirationTtl: TTL_SECONDS }),
+    appendTimestamp(kv, token, matchSlug, source, timestamp),
   ]);
 }
 
-async function appendTimestamp(kv: KVNamespace, slug: string, source: string, ts: number): Promise<void> {
-  const key = `index:timestamps:${slug}:${source}`;
+async function appendTimestamp(kv: KVNamespace, token: string, slug: string, source: string, ts: number): Promise<void> {
+  const key = `u:${token}:index:timestamps:${slug}:${source}`;
   const existing = await kv.get(key);
   const arr: number[] = existing ? JSON.parse(existing) : [];
   arr.push(ts);
@@ -99,53 +168,53 @@ async function appendTimestamp(kv: KVNamespace, slug: string, source: string, ts
   await kv.put(key, JSON.stringify(trimmed), { expirationTtl: TTL_SECONDS });
 }
 
-export async function getLatestPrice(env: Env, slug: string, source: string): Promise<PriceSnapshot | null> {
-  const val = await env.PRICE_DATA.get(`latest:${slug}:${source}`);
+export async function getLatestPrice(env: Env, token: string, slug: string, source: string): Promise<PriceSnapshot | null> {
+  const val = await env.PRICE_DATA.get(`u:${token}:latest:${slug}:${source}`);
   return val ? JSON.parse(val) : null;
 }
 
-export async function getLastCheck(env: Env, slug: string, source: string): Promise<string | null> {
-  return env.PRICE_DATA.get(`meta:lastCheck:${slug}:${source}`);
+export async function getLastCheck(env: Env, token: string, slug: string, source: string): Promise<string | null> {
+  return env.PRICE_DATA.get(`u:${token}:meta:lastCheck:${slug}:${source}`);
 }
 
-export async function getLastAlertTime(env: Env, slug: string, key: string): Promise<number | null> {
-  const val = await env.PRICE_DATA.get(`meta:lastAlert:${slug}:${key}`);
+export async function getLastAlertTime(env: Env, token: string, slug: string, key: string): Promise<number | null> {
+  const val = await env.PRICE_DATA.get(`u:${token}:meta:lastAlert:${slug}:${key}`);
   return val ? new Date(val).getTime() : null;
 }
 
-export async function setLastAlertTime(env: Env, slug: string, key: string): Promise<void> {
-  await env.PRICE_DATA.put(`meta:lastAlert:${slug}:${key}`, new Date().toISOString(), { expirationTtl: TTL_SECONDS });
+export async function setLastAlertTime(env: Env, token: string, slug: string, key: string): Promise<void> {
+  await env.PRICE_DATA.put(`u:${token}:meta:lastAlert:${slug}:${key}`, new Date().toISOString(), { expirationTtl: TTL_SECONDS });
 }
 
-export async function getScrapeBlocked(env: Env, slug: string): Promise<boolean> {
-  const val = await env.PRICE_DATA.get(`meta:scrapeBlocked:${slug}`);
+export async function getScrapeBlocked(env: Env, token: string, slug: string): Promise<boolean> {
+  const val = await env.PRICE_DATA.get(`u:${token}:meta:scrapeBlocked:${slug}`);
   return val === "true";
 }
 
-export async function setScrapeBlocked(env: Env, slug: string, blocked: boolean): Promise<void> {
+export async function setScrapeBlocked(env: Env, token: string, slug: string, blocked: boolean): Promise<void> {
   if (blocked) {
-    await env.PRICE_DATA.put(`meta:scrapeBlocked:${slug}`, "true", { expirationTtl: TTL_SECONDS });
+    await env.PRICE_DATA.put(`u:${token}:meta:scrapeBlocked:${slug}`, "true", { expirationTtl: TTL_SECONDS });
   } else {
-    await env.PRICE_DATA.delete(`meta:scrapeBlocked:${slug}`);
+    await env.PRICE_DATA.delete(`u:${token}:meta:scrapeBlocked:${slug}`);
   }
 }
 
-export async function getLastScrapeTime(env: Env): Promise<number | null> {
-  const val = await env.PRICE_DATA.get("meta:lastScrape");
+export async function getLastScrapeTime(env: Env, token: string): Promise<number | null> {
+  const val = await env.PRICE_DATA.get(`u:${token}:meta:lastScrape`);
   return val ? parseInt(val) : null;
 }
 
-export async function setLastScrapeTime(env: Env): Promise<void> {
-  await env.PRICE_DATA.put("meta:lastScrape", String(Date.now()), { expirationTtl: TTL_SECONDS });
+export async function setLastScrapeTime(env: Env, token: string): Promise<void> {
+  await env.PRICE_DATA.put(`u:${token}:meta:lastScrape`, String(Date.now()), { expirationTtl: TTL_SECONDS });
 }
 
-export async function getPriceHistory(env: Env, slug: string, source: string): Promise<PriceSnapshot[]> {
+export async function getPriceHistory(env: Env, token: string, slug: string, source: string): Promise<PriceSnapshot[]> {
   const kv = env.PRICE_DATA;
-  const indexVal = await kv.get(`index:timestamps:${slug}:${source}`);
+  const indexVal = await kv.get(`u:${token}:index:timestamps:${slug}:${source}`);
   if (!indexVal) return [];
   const timestamps: number[] = JSON.parse(indexVal);
   const snapshots: PriceSnapshot[] = [];
-  const keys = timestamps.map((ts) => `prices:${slug}:${source}:${ts}`);
+  const keys = timestamps.map((ts) => `u:${token}:prices:${slug}:${source}:${ts}`);
   for (let i = 0; i < keys.length; i += 50) {
     const batch = keys.slice(i, i + 50);
     const results = await Promise.all(batch.map((k) => kv.get(k)));

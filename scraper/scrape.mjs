@@ -6,6 +6,13 @@ if (!WORKER_URL) {
   process.exit(1);
 }
 
+const SCRAPER_SECRET = process.env.SCRAPER_SECRET;
+if (!SCRAPER_SECRET) {
+  console.error("SCRAPER_SECRET env var required");
+  process.exit(1);
+}
+const AUTH_HEADERS = { Authorization: `Bearer ${SCRAPER_SECRET}` };
+
 // Cron runs are the only ones that should respect the alert cooldown —
 // anything else (button click, auto-triggered by tracking/editing a watch)
 // is the user actively engaging right now and should always notify.
@@ -88,12 +95,12 @@ async function scrapeFromPerformerPage(page, watch) {
   return null;
 }
 
-async function postToWorker(price, failure) {
-  const body = { prices: price ? [price] : [], failures: failure ? [failure] : [], manual: IS_MANUAL };
+async function postToWorker(token, price, failure) {
+  const body = { token, prices: price ? [price] : [], failures: failure ? [failure] : [], manual: IS_MANUAL };
   try {
     const res = await fetch(`${WORKER_URL}/api/ingest`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...AUTH_HEADERS },
       body: JSON.stringify(body),
     });
     console.log("  Worker response:", JSON.stringify(await res.json()));
@@ -106,19 +113,31 @@ async function postToWorker(price, failure) {
 
 async function main() {
   console.log("Fetching watches from", WORKER_URL);
-  const watchesRes = await fetch(`${WORKER_URL}/api/watches`);
+  const watchesRes = await fetch(`${WORKER_URL}/api/scraper/watches`, { headers: AUTH_HEADERS });
+  if (!watchesRes.ok) {
+    console.error(`Failed to fetch watches: ${watchesRes.status}`);
+    process.exit(1);
+  }
   const { watches } = await watchesRes.json();
 
   if (!watches || watches.length === 0) {
-    console.log("No watches configured — nothing to scrape");
+    console.log("No watches configured across any account — nothing to scrape");
     return;
   }
-  console.log(`Found ${watches.length} watched event(s)`);
+  console.log(`Found ${watches.length} watched event(s) across all accounts`);
 
   const now = new Date();
   const upcomingWatches = watches.filter((w) => {
     if (new Date(w.date) < now) {
-      console.log(`Skipping ${w.slug} — already passed`);
+      console.log(`Skipping ${w.slug} (account ${w.token}) — already passed`);
+      return false;
+    }
+    // On the cron schedule, only scrape accounts that are actually due —
+    // each account has its own configured interval. Manual triggers
+    // (button click, or auto-triggered by tracking/editing a watch)
+    // bypass this and always scrape everything, same as before.
+    if (!IS_MANUAL && !w.dueForScrape) {
+      console.log(`Skipping ${w.slug} (account ${w.token}) — not due yet`);
       return false;
     }
     return true;
@@ -172,7 +191,7 @@ async function main() {
 
     if (found) {
       succeeded++;
-      await postToWorker({
+      await postToWorker(watch.token, {
         timestamp: Date.now(),
         source: "get-in",
         matchSlug: watch.slug,
@@ -184,7 +203,7 @@ async function main() {
     } else {
       failed++;
       if (lastErr) console.error(`  Giving up on ${watch.slug}: ${lastErr.message}`);
-      await postToWorker(null, { matchSlug: watch.slug, reason: lastErr ? "error" : "no-price" });
+      await postToWorker(watch.token, null, { matchSlug: watch.slug, reason: lastErr ? "error" : "no-price" });
     }
 
     // A real gap before the next performer page, on top of the fresh

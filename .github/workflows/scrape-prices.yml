@@ -51,6 +51,7 @@ jobs:
         working-directory: scraper
         env:
           WORKER_URL: ${{ secrets.WORKER_URL }}
+          SCRAPER_SECRET: ${{ secrets.SCRAPER_SECRET }}
           TRIGGER_EVENT: ${{ github.event_name }}
         run: npm run scrape
 
