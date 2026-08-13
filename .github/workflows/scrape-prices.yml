@@ -1,10 +1,16 @@
 name: Scrape Ticket Prices
 
 on:
-  schedule:
-    # Runs every 15 min. Actual scrape frequency is controlled from the dashboard
-    # under Alerts & Settings → Resale Scrape Interval.
-    - cron: "*/15 * * * *"
+  # Cron paused ~2026-08-12 — ticketdata.com is challenging every visit with
+  # a Cloudflare bot check, so scheduled runs were just burning through
+  # failures. Re-enable (uncomment the schedule block below) around
+  # 2026-08-19 to see if it's eased off. workflow_dispatch still works for
+  # manual spot-checks via the dashboard's "Scrape Prices" button in the
+  # meantime.
+  # schedule:
+  #   # Runs every 15 min. Actual scrape frequency is controlled from the dashboard
+  #   # under Alerts & Settings → Resale Scrape Interval.
+  #   - cron: "*/15 * * * *"
   workflow_dispatch: {}      # Also triggered from the dashboard "Scrape Prices" button
 
 jobs:
