@@ -16,11 +16,15 @@ interface SeatGeekEvent {
     lowest_sg_base_price?: number | null;
     lowest_price_good_deals?: number | null;
     listing_count?: number | null;
+    average_price?: number | null;
+    median_price?: number | null;
   };
 }
 
 // found → a price; otherwise a human-readable reason shown on the card.
-export type SeatGeekResult = { price: number; url: string } | { price: null; note: string };
+export type SeatGeekResult =
+  | { price: number; url: string; priceType: "lowest" | "average" | "median" }
+  | { price: null; note: string; url?: string };
 
 function norm(s: string): string {
   return (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -35,14 +39,26 @@ function slugify(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
-// SeatGeek doesn't always fill lowest_price for regular API keys; fall back
-// to the other "cheapest" fields it exposes before giving up.
-function cheapest(e: SeatGeekEvent): number | null {
+// SeatGeek doesn't always fill lowest_price for regular API keys. Try the
+// other "cheapest" fields, then fall back to average / median, labeled as
+// such. (An average under target still means the cheapest is under target,
+// so alerts stay correct; they just fire later.)
+function bestPrice(e: SeatGeekEvent): { value: number; type: "lowest" | "average" | "median" } | null {
   const st = e.stats || {};
+  const ok = (v: unknown): v is number => typeof v === "number" && v > 0;
   for (const v of [st.lowest_price, st.lowest_sg_base_price, st.lowest_price_good_deals]) {
-    if (typeof v === "number" && v > 0) return v;
+    if (ok(v)) return { value: v, type: "lowest" };
   }
+  if (ok(st.average_price)) return { value: st.average_price, type: "average" };
+  if (ok(st.median_price)) return { value: st.median_price, type: "median" };
   return null;
+}
+
+// Which stats fields SeatGeek actually filled in, for the "no price" note.
+function filledStats(e: SeatGeekEvent): string {
+  const st = (e.stats || {}) as Record<string, unknown>;
+  const filled = Object.keys(st).filter((k) => st[k] !== null && st[k] !== undefined && st[k] !== 0);
+  return filled.length ? filled.join(", ") : "none";
 }
 
 async function search(params: Record<string, string>, clientId: string): Promise<SeatGeekEvent[]> {
@@ -66,8 +82,14 @@ export async function fetchSeatGeekPrice(watch: WatchedEvent, clientId: string):
   const when = { "datetime_utc.gte": fmt(eventTime - windowMs), "datetime_utc.lte": fmt(eventTime + windowMs) };
   const performer = performerQuery(watch.name);
 
-  // Exact performer slug first (precise), then free-text search as a fallback.
-  let events = await search({ "performers.slug": slugify(performer), ...when }, clientId);
+  // Ask for priced events first (lowest_price.gt=0) so a priced listing of
+  // the show wins over a duplicate with empty stats; exact performer slug
+  // before free-text q. Then the same without the price filter, so we can
+  // still tell "show not found" from "found but no price".
+  const slug = slugify(performer);
+  let events = await search({ "performers.slug": slug, "lowest_price.gt": "0", ...when }, clientId);
+  if (events.length === 0) events = await search({ q: performer, "lowest_price.gt": "0", ...when }, clientId);
+  if (events.length === 0) events = await search({ "performers.slug": slug, ...when }, clientId);
   if (events.length === 0) events = await search({ q: performer, ...when }, clientId);
   if (events.length === 0) {
     return { price: null, note: `SeatGeek has no "${performer}" events near this date` };
@@ -94,10 +116,14 @@ export async function fetchSeatGeekPrice(watch: WatchedEvent, clientId: string):
     const seen = events.slice(0, 2).map((e) => `${e.venue?.name || "?"}, ${e.venue?.city || "?"}`).join("; ");
     return { price: null, note: `SeatGeek has ${events.length} show(s) near this date, none at this venue (saw: ${seen})` };
   }
-  const price = cheapest(best);
-  if (price == null) {
+  const p = bestPrice(best);
+  if (!p) {
     console.log(`SeatGeek matched event ${best.id} but no price; stats=${JSON.stringify(best.stats)}`);
-    return { price: null, note: `Found the show on SeatGeek (#${best.id}) but its API isn't sharing a price for it` };
+    return {
+      price: null,
+      note: `Found the show on SeatGeek, but its API isn't sharing a price for it (stats sent: ${filledStats(best)})`,
+      url: best.url,
+    };
   }
-  return { price, url: best.url };
+  return { price: Math.round(p.value), url: best.url, priceType: p.type };
 }

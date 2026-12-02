@@ -52,7 +52,9 @@ export async function checkAndAlert(
 
   const title = `${event.name} — $${snapshot.minPrice}!`;
   const body = [
-    `${snapshot.source} has tickets at $${snapshot.minPrice}`,
+    snapshot.priceType === "average" || snapshot.priceType === "median"
+      ? `${snapshot.source} ${snapshot.priceType} ticket price is $${snapshot.minPrice} (lowest not available; the cheapest is likely lower)`
+      : `${snapshot.source} has tickets at $${snapshot.minPrice}`,
     event.ticketsWanted > 1 ? `(looking for ${event.ticketsWanted} together)` : "",
     `Target: ≤$${event.maxPrice}`,
     "",

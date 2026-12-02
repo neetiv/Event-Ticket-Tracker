@@ -491,12 +491,18 @@ function renderTrackedView(container) {
         cls = p <= event.maxPrice * 0.85 ? 'green' : p <= event.maxPrice ? 'amber' : p <= event.maxPrice * 1.15 ? 'auburn' : 'red';
         val = '$'+p;
         if (latest.maxPrice && latest.maxPrice !== latest.minPrice) sub = 'Range: $'+latest.minPrice+' – $'+latest.maxPrice;
+        if (latest.priceType === 'average' || latest.priceType === 'median') {
+          val = '~$'+p+' <span style="font-size:.55em;font-weight:500">'+latest.priceType+'</span>';
+          sub = (sub?sub+'<br>':'')+(SOURCE_LABELS[source]||source)+' isn&rsquo;t sharing its lowest price, so this is the '+latest.priceType+' ticket price. The cheapest is likely lower.';
+        }
         // A newer failed check than the price shown: say so, keep the old price.
         if (st && !st.ok && (!data.lastCheck || new Date(st.time) > new Date(data.lastCheck))) sub = (sub?sub+'<br>':'')+'<span style="color:#c45c6e">Latest check: '+esc(st.note||'failed')+'</span>';
       } else if (CFG.configured && CFG.configured[source] === false) {
         val = 'Not set up'; sub = 'API key not configured';
       } else if (st && !st.ok) {
         val = 'No price'; sub = '<span style="color:#c45c6e">'+esc(st.note||'Check failed')+'</span>';
+        // Matched the show but no price shared: send them to the live page.
+        if (st.url && String(st.url).startsWith('https://')) sub += '<br><a href="'+esc(st.url)+'" target="_blank">See live prices on '+(SOURCE_LABELS[source]||source)+' &rarr;</a>';
       } else {
         val = 'Checking&hellip;'; sub = 'First prices on their way';
       }
@@ -637,8 +643,9 @@ function renderAccordionChart(idx) {
   const colors = {'get-in':'#7a4d9e','seatgeek':'#5a9e8c'};
   for (const [source, data] of Object.entries(event.sources || {})) {
     if (!data.history || data.history.length === 0) continue;
+    const pt = data.latest && data.latest.priceType;
     datasets.push({
-      label: SOURCE_LABELS[source] || source.charAt(0).toUpperCase()+source.slice(1),
+      label: (SOURCE_LABELS[source] || source.charAt(0).toUpperCase()+source.slice(1)) + (pt === 'average' || pt === 'median' ? ' ('+pt+')' : ''),
       data: data.history.filter(h=>h.minPrice!==null).map(h=>({x:h.timestamp,y:h.minPrice})),
       borderColor:colors[source]||'#9b72b0',backgroundColor:(colors[source]||'#9b72b0')+'20',
       borderWidth:2,pointRadius:1.5,tension:0.3,fill:true,

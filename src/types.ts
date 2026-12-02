@@ -19,6 +19,9 @@ export interface PriceSnapshot {
   maxPrice: number | null;
   currency: string;
   url: string;
+  // What minPrice represents. Missing = the cheapest listing. "average" /
+  // "median" = the source only shared that stat, shown and labeled as such.
+  priceType?: "lowest" | "average" | "median";
 }
 
 export interface CityWatch {

@@ -92,7 +92,7 @@ type ApiPollResult = { slug: string; source: string; price: number | null };
 async function pollApiSources(env: Env, token: string, manual: boolean): Promise<ApiPollResult[]> {
   const results: ApiPollResult[] = [];
   // Each source is skipped unless its credentials are configured.
-  const sources: { name: string; fetch: (w: WatchedEvent) => Promise<{ price: number; url: string } | { price: null; note: string }> }[] = [];
+  const sources: { name: string; fetch: (w: WatchedEvent) => Promise<{ price: number; url: string; priceType?: "lowest" | "average" | "median" } | { price: null; note: string; url?: string }> }[] = [];
   if (env.SEATGEEK_CLIENT_ID) sources.push({ name: "seatgeek", fetch: (w) => fetchSeatGeekPrice(w, env.SEATGEEK_CLIENT_ID!) });
   // StubHub (src/sources/stubhub.ts) is shelved for now — was unreliable.
   // To re-enable, import fetchStubHubPrice and push { name: "stubhub", ... } here.
@@ -109,7 +109,7 @@ async function pollApiSources(env: Env, token: string, manual: boolean): Promise
       const found = await src.fetch(w);
       results.push({ slug: w.slug, source: src.name, price: found.price });
       if (found.price === null) {
-        await setSourceStatus(env, token, w.slug, src.name, { time: new Date().toISOString(), ok: false, note: found.note });
+        await setSourceStatus(env, token, w.slug, src.name, { time: new Date().toISOString(), ok: false, note: found.note, url: found.url });
         continue;
       }
       await setSourceStatus(env, token, w.slug, src.name, { time: new Date().toISOString(), ok: true });
@@ -121,6 +121,7 @@ async function pollApiSources(env: Env, token: string, manual: boolean): Promise
         maxPrice: found.price,
         currency: "USD",
         url: found.url,
+        priceType: found.priceType,
       };
       await savePrice(env, token, snap);
       await checkAndAlert(env, token, w, snap, manual);
