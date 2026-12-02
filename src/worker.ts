@@ -207,12 +207,19 @@ export default {
       const email = (body.email || "").trim();
       // Always return the same generic response whether or not the email is
       // on file — don't let this endpoint be used to check who has an account.
+      // Running locally (npm run demo) there's no email service, so hand the
+      // link straight back. Never true on the live site's hostname.
+      const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
       if (isValidEmail(email)) {
         const account = await getAccountByEmail(env, email);
+        if (account && isLocal) {
+          return json({ ok: true, message: "Local demo: no email is sent. Here's your link:", link: `${url.origin}/u/${account.token}` });
+        }
         if (account) {
           ctx.waitUntil(sendRecoveryEmail(env, email, account.token, `${url.origin}/u/${account.token}`));
         }
       }
+      if (isLocal) return json({ ok: true, message: "Local demo: no account with that email on this local copy. Sign up first (local accounts are separate from the live site)." });
       return json({ ok: true, message: "If that email has an account, a link is on its way." });
     }
 

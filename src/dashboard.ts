@@ -154,6 +154,12 @@ export function renderRecovery(): string {
         const res = await fetch('/api/recover', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({email})});
         const data = await res.json();
         status.textContent = data.message || 'If that email has an account, a link is on its way.';
+        if (data.link) {
+          const a = document.createElement('a');
+          a.href = data.link; a.textContent = data.link;
+          status.appendChild(document.createElement('br'));
+          status.appendChild(a);
+        }
       } catch(e) { status.textContent = 'Something went wrong.'; }
       btn.disabled = false;
       btn.textContent = 'Send My Link';
