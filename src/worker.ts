@@ -1,8 +1,10 @@
 import { Env, WatchedEvent } from "./types";
 import { searchEvents } from "./sources/ticketmaster";
+import { fetchSeatGeekPrice } from "./sources/seatgeek";
+import { fetchStubHubPrice } from "./sources/stubhub";
 import {
   savePrice, getWatches, addWatch, removeWatch, getSettings, saveSettings,
-  getLastScrapeTime, setLastScrapeTime, getScrapeBlocked, setScrapeBlocked, getNtfyLog,
+  getLastScrapeTime, setLastScrapeTime, getLastApiPollTime, setLastApiPollTime, getScrapeBlocked, setScrapeBlocked, getNtfyLog,
   createAccount, getAccountByToken, getAccountByEmail, getAllAccountTokens,
 } from "./storage";
 import { checkAndAlert, notifyNewEvents, notifyScrapeIssue, sendRecoveryEmail } from "./alerts";
@@ -90,11 +92,51 @@ async function checkNewEvents(env: Env, token: string): Promise<void> {
   }
 }
 
+// Polls API-based price sources (SeatGeek, StubHub) for one account's
+// upcoming watches, straight from the Worker — no browser or GitHub runner
+// involved. `manual` = the user is actively engaging (button click, new or
+// edited watch): skip the interval check and bypass the alert cooldown.
+async function pollApiSources(env: Env, token: string, manual: boolean): Promise<void> {
+  // Each source is skipped unless its credentials are configured.
+  const sources: { name: string; fetch: (w: WatchedEvent) => Promise<{ price: number; url: string } | null> }[] = [];
+  if (env.SEATGEEK_CLIENT_ID) sources.push({ name: "seatgeek", fetch: (w) => fetchSeatGeekPrice(w, env.SEATGEEK_CLIENT_ID!) });
+  if (env.STUBHUB_CLIENT_ID && env.STUBHUB_CLIENT_SECRET) sources.push({ name: "stubhub", fetch: (w) => fetchStubHubPrice(env, w) });
+  if (sources.length === 0) return;
+  if (!manual) {
+    const [settings, last] = await Promise.all([getSettings(env, token), getLastApiPollTime(env, token)]);
+    const intervalMs = (settings.scrapeIntervalMinutes ?? 60) * 60 * 1000;
+    if (last && Date.now() - last < intervalMs) return;
+  }
+  const now = Date.now();
+  const watches = (await getWatches(env, token)).filter((w) => new Date(w.date).getTime() > now);
+  for (const w of watches) for (const src of sources) {
+    try {
+      const found = await src.fetch(w);
+      if (!found) continue;
+      const snap = {
+        timestamp: Date.now(),
+        source: src.name,
+        matchSlug: w.slug,
+        minPrice: found.price,
+        maxPrice: found.price,
+        currency: "USD",
+        url: found.url,
+      };
+      await savePrice(env, token, snap);
+      await checkAndAlert(env, token, w, snap, manual);
+    } catch (err) {
+      console.error(`${src.name} poll failed for ${w.slug}: ${(err as Error).message}`);
+    }
+  }
+  await setLastApiPollTime(env, token);
+}
+
 export default {
   async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
     const tokens = await getAllAccountTokens(env);
     for (const token of tokens) {
       await checkNewEvents(env, token);
+      await pollApiSources(env, token, false);
     }
   },
 
@@ -255,6 +297,7 @@ export default {
       const isNew = !existing;
       const priceOrQtyChanged = !!existing && (existing.maxPrice !== body.maxPrice || existing.ticketsWanted !== body.ticketsWanted);
       await addWatch(env, token, body);
+      if (isNew || priceOrQtyChanged) ctx.waitUntil(pollApiSources(env, token, true));
       if ((isNew || priceOrQtyChanged) && env.GITHUB_PAT) {
         // Not awaited — but must be handed to waitUntil, or Cloudflare can
         // cancel it the instant the response below is sent, before GitHub
@@ -290,6 +333,8 @@ export default {
       // it's tied to the account's identity, not a preference.
       const account = await getAccountByToken(env, token);
       body.ntfyTopic = account!.ntfyTopic;
+      if (body.alertMethod !== "ntfy") body.alertMethod = "email";
+      delete body.smsGatewayEmail;
       await saveSettings(env, token, body);
       return json({ ok: true });
     }
@@ -303,6 +348,7 @@ export default {
     }
 
     if (path === "/api/scrape" && request.method === "POST") {
+      ctx.waitUntil(pollApiSources(env, token, true));
       if (!env.GITHUB_PAT) return json({ error: "GitHub PAT not configured" }, 500);
       const res = await fetch(
         "https://api.github.com/repos/neetiv/Event-Ticket-Tracker/actions/workflows/scrape-prices.yml/dispatches",

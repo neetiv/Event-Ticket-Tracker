@@ -5,7 +5,7 @@ export interface WatchedEvent {
   venue: string;
   city: string;
   ticketmasterEventId?: string;
-  ticketsWanted: number;
+  ticketsWanted: number; // 0 = any quantity
   maxPrice: number;
   alertsEnabled: boolean;
   url: string;
@@ -28,9 +28,8 @@ export interface CityWatch {
 }
 
 export interface UserSettings {
-  alertMethod: "ntfy" | "sms" | "both";
+  alertMethod: "email" | "ntfy";
   ntfyTopic: string;
-  smsGatewayEmail?: string;
   cityWatches?: CityWatch[];
   scrapeIntervalMinutes?: number;
   alertCooldownMinutes?: number;
@@ -61,5 +60,8 @@ export interface Env {
   GITHUB_PAT?: string;
   RESEND_API_KEY?: string;
   SCRAPER_SECRET?: string;
+  SEATGEEK_CLIENT_ID?: string;
+  STUBHUB_CLIENT_ID?: string;
+  STUBHUB_CLIENT_SECRET?: string;
   DRY_RUN: string;
 }

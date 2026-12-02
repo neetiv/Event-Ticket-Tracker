@@ -1,8 +1,8 @@
 import { Env, PriceSnapshot, Account } from "./types";
 import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked } from "./storage";
 
-const SOURCES = ["get-in"];
-const SOURCE_LABELS: Record<string, string> = { "get-in": "Resale Get-In" };
+const SOURCES = ["get-in", "seatgeek", "stubhub"];
+const SOURCE_LABELS: Record<string, string> = { "get-in": "Resale Get-In", seatgeek: "SeatGeek", stubhub: "StubHub" };
 
 export async function renderDashboard(env: Env, token: string, account: Account): Promise<Response> {
   const watches = await getWatches(env, token);
@@ -262,13 +262,26 @@ const WATCHES = ${JSON.stringify(watchData)};
 const SETTINGS = ${JSON.stringify(settings)};
 const ACCOUNT = ${JSON.stringify(account)};
 const SOURCE_LABELS = ${JSON.stringify(SOURCE_LABELS)};
-let activeView = '_search';
+// Restored from sessionStorage so actions that reload the page (removing
+// or saving a tracked event, settings changes) keep you on the same tab
+// instead of bouncing back to Explore.
+let activeView = sessionStorage.getItem('activeView') || '_search';
+if (activeView === '_tracked' && WATCHES.length === 0) activeView = '_search';
 let chart = null;
 
 function init() {
   renderTabs();
   showView(activeView);
 }
+
+// Ticket quantity picker: 0 means "any number of tickets".
+function qtyOptions(selected) {
+  let o = '<option value="0"'+(selected===0?' selected':'')+'>Any</option>';
+  for (let n = 1; n <= 10; n++) o += '<option value="'+n+'"'+(selected===n?' selected':'')+'>'+n+'</option>';
+  return o;
+}
+function parseQty(v) { const n = parseInt(v); return isNaN(n) ? 0 : n; }
+function qtyLabel(n) { return n > 0 ? n+' ticket'+(n===1?'':'s') : 'any # of tickets'; }
 
 function renderTabs() {
   const c = document.getElementById('tabs');
@@ -280,6 +293,7 @@ function renderTabs() {
   c.innerHTML = html;
   c.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
     activeView = t.dataset.view;
+    sessionStorage.setItem('activeView', activeView);
     renderTabs();
     showView(activeView);
   }));
@@ -379,7 +393,7 @@ function trackEvent(event) {
     '<div class="form-group" style="margin-bottom:12px"><label>&#127804; Alert when price drops below ($)</label>'+
       '<input type="number" id="trackPrice" value="'+defaultPrice+'" min="1" style="font-size:1.1rem;text-align:center"></div>'+
     '<div class="form-group" style="margin-bottom:12px"><label>&#127804; How many tickets?</label>'+
-      '<input type="number" id="trackQty" value="2" min="1" max="10" style="font-size:1.1rem;text-align:center"></div>'+
+      '<select id="trackQty" style="font-size:1.1rem;text-align:center">'+qtyOptions(0)+'</select></div>'+
     '<div style="display:flex;gap:8px;justify-content:center;margin-top:16px">'+
       '<button class="btn btn-mint" id="trackConfirm" style="padding:10px 28px;font-size:.95rem">&#127804; Start Tracking</button>'+
       '<button class="btn" id="trackCancel" style="padding:10px 20px;background:#e6dced;color:#5a3d7a">Cancel</button>'+
@@ -399,7 +413,7 @@ function trackEvent(event) {
       venue: event.venue || '',
       city: (event.city||'')+(event.state?', '+event.state:''),
       ticketmasterEventId: event.eventId,
-      ticketsWanted: parseInt(document.getElementById('trackQty').value) || 2,
+      ticketsWanted: parseQty(document.getElementById('trackQty').value),
       maxPrice: parseInt(document.getElementById('trackPrice').value) || 100,
       alertsEnabled: true,
       url: event.url || 'https://www.ticketmaster.com/event/'+event.eventId,
@@ -497,7 +511,7 @@ function renderTrackedView(container) {
         '<div class="panel">'+
           '<div class="form-row">'+
             '<div class="form-group"><label>Max Price ($)</label><input type="number" class="edit-price" data-idx="'+idx+'" value="'+event.maxPrice+'" min="1"></div>'+
-            '<div class="form-group"><label>Tickets</label><input type="number" class="edit-qty" data-idx="'+idx+'" value="'+event.ticketsWanted+'" min="1" max="10"></div>'+
+            '<div class="form-group"><label>Tickets</label><select class="edit-qty" data-idx="'+idx+'">'+qtyOptions(event.ticketsWanted||0)+'</select></div>'+
             '<div class="form-group"><label>Alerts</label><select class="edit-alerts" data-idx="'+idx+'"><option value="true"'+(event.alertsEnabled?' selected':'')+'>On</option><option value="false"'+(!event.alertsEnabled?' selected':'')+'>Off</option></select></div>'+
             '<div><button class="btn btn-primary btn-sm save-watch" data-idx="'+idx+'">Save</button></div>'+
           '</div>'+
@@ -530,7 +544,7 @@ function renderTrackedView(container) {
       const updated = Object.assign({}, original);
       delete updated.sources;
       updated.maxPrice = parseInt(container.querySelector('.edit-price[data-idx="'+i+'"]').value) || 100;
-      updated.ticketsWanted = parseInt(container.querySelector('.edit-qty[data-idx="'+i+'"]').value) || 2;
+      updated.ticketsWanted = parseQty(container.querySelector('.edit-qty[data-idx="'+i+'"]').value);
       updated.alertsEnabled = container.querySelector('.edit-alerts[data-idx="'+i+'"]').value === 'true';
       const willRescrape = updated.maxPrice !== original.maxPrice || updated.ticketsWanted !== original.ticketsWanted;
 
@@ -597,7 +611,7 @@ function renderAccordionChart(idx) {
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   const datasets = [];
-  const colors = {'get-in':'#7a4d9e'};
+  const colors = {'get-in':'#7a4d9e','seatgeek':'#5a9e8c','stubhub':'#c47a9e'};
   for (const [source, data] of Object.entries(event.sources || {})) {
     if (!data.history || data.history.length === 0) continue;
     datasets.push({
@@ -663,14 +677,14 @@ function renderEventView(container, event) {
   }
 
   container.innerHTML =
-    '<div class="info-row"><span class="info-detail">'+event.venue+', '+event.city+' &middot; '+dateStr+' &middot; '+daysLeft+' days &middot; '+event.ticketsWanted+' tickets</span>'+badge+'</div>'+
+    '<div class="info-row"><span class="info-detail">'+event.venue+', '+event.city+' &middot; '+dateStr+' &middot; '+daysLeft+' days &middot; '+qtyLabel(event.ticketsWanted||0)+'</span>'+badge+'</div>'+
     (event.url?'<div style="margin-bottom:12px"><a href="'+event.url+'" target="_blank" class="btn btn-primary btn-sm">View on Ticketmaster</a></div>':'')+
     '<div class="cards">'+cardsHtml+'</div>'+
     '<div class="chart-box"><canvas id="priceChart"></canvas></div>'+
     '<div class="panel">'+
       '<div class="form-row">'+
         '<div class="form-group"><label>Max Price ($)</label><input type="number" id="editPrice" value="'+event.maxPrice+'" min="1"></div>'+
-        '<div class="form-group"><label>Tickets</label><input type="number" id="editQty" value="'+event.ticketsWanted+'" min="1" max="10"></div>'+
+        '<div class="form-group"><label>Tickets</label><select id="editQty">'+qtyOptions(event.ticketsWanted||0)+'</select></div>'+
         '<div class="form-group"><label>Alerts</label><select id="editAlerts"><option value="true"'+(event.alertsEnabled?' selected':'')+'>On</option><option value="false"'+(!event.alertsEnabled?' selected':'')+'>Off</option></select></div>'+
         '<div><button class="btn btn-primary btn-sm" id="saveBtn">Save</button></div>'+
       '</div>'+
@@ -683,7 +697,7 @@ function renderEventView(container, event) {
     const updated = Object.assign({}, event);
     delete updated.sources;
     updated.maxPrice = parseInt(document.getElementById('editPrice').value) || 100;
-    updated.ticketsWanted = parseInt(document.getElementById('editQty').value) || 2;
+    updated.ticketsWanted = parseQty(document.getElementById('editQty').value);
     updated.alertsEnabled = document.getElementById('editAlerts').value === 'true';
     await fetch('/api/watches', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(updated)});
     location.reload();
@@ -699,7 +713,7 @@ function renderChart(event) {
   const ctx = document.getElementById('priceChart').getContext('2d');
   if (chart) chart.destroy();
   const datasets = [];
-  const colors = {'get-in':'#7a4d9e'};
+  const colors = {'get-in':'#7a4d9e','seatgeek':'#5a9e8c','stubhub':'#c47a9e'};
   for (const [source, data] of Object.entries(event.sources)) {
     if (data.history.length === 0) continue;
     datasets.push({
@@ -732,7 +746,7 @@ function renderChart(event) {
 
 // =============== SETTINGS VIEW ===============
 function renderSettingsView(container) {
-  const curMethod = SETTINGS.alertMethod || 'ntfy';
+  const curMethod = SETTINGS.alertMethod === 'ntfy' ? 'ntfy' : 'email';
   const si = SETTINGS.scrapeIntervalMinutes || 60;
   const ac = SETTINGS.alertCooldownMinutes || 0;
   container.innerHTML =
@@ -753,7 +767,7 @@ function renderSettingsView(container) {
     '<h2>&#127800; Notification Settings</h2>'+
     '<div class="panel">'+
       '<div class="form-group" style="margin-bottom:12px"><label>Alert Method</label>'+
-        '<select id="sMethod"><option value="ntfy"'+(curMethod==='ntfy'?' selected':'')+'>ntfy (push notifications)</option><option value="sms"'+(curMethod==='sms'?' selected':'')+'>SMS (text messages)</option><option value="both"'+(curMethod==='both'?' selected':'')+'>Both</option></select></div>'+
+        '<select id="sMethod"><option value="email"'+(curMethod==='email'?' selected':'')+'>Email ('+String(ACCOUNT.email||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')+')</option><option value="ntfy"'+(curMethod==='ntfy'?' selected':'')+'>ntfy (push notifications)</option></select></div>'+
       '<div class="form-group" style="margin-bottom:12px"><label>Alert Cooldown</label>'+
         '<select id="sAlertCooldown">'+
           '<option value="0"'+(ac===0?' selected':'')+'>Every time (no cooldown)</option>'+
@@ -775,15 +789,6 @@ function renderSettingsView(container) {
           '<option value="360"'+(si===360?' selected':'')+'>Every 6 hours</option>'+
         '</select>'+
         '<div class="card-sub" style="margin-top:4px">GitHub Actions checks every 15 min and skips runs that are not due yet. Increase frequency as event date gets closer.</div></div>'+
-      '<div id="smsSettings"'+(curMethod==='ntfy'?' class="hidden"':'')+'>'+
-        '<div class="form-group" style="margin-bottom:10px"><label>SMS Gateway Email</label><input type="text" id="sSms" value="'+(SETTINGS.smsGatewayEmail||'')+'" placeholder="2065551234@tmomail.net">'+
-          '<div class="card-sub" style="margin-top:4px">Your 10-digit number + carrier domain. Find yours:<br>'+
-            '&#127804; <strong>T-Mobile:</strong> number@tmomail.net<br>'+
-            '&#127804; <strong>AT&amp;T:</strong> number@txt.att.net<br>'+
-            '&#127804; <strong>Verizon:</strong> number@vtext.com<br>'+
-            '&#127804; <strong>Sprint:</strong> number@messaging.sprintpcs.com<br>'+
-            '<a href="https://avtech.com/articles/138/list-of-carrier-gateway-addresses/" target="_blank">Full list of carrier gateways &rarr;</a></div>'+
-        '</div></div>'+
       '<button class="btn btn-primary" id="saveSettings">Save Settings</button>'+
     '</div>'+
     '<h2>&#127800; New Event Alerts</h2>'+
@@ -860,9 +865,6 @@ function renderSettingsView(container) {
     location.reload();
   });
 
-  document.getElementById('sMethod').addEventListener('change', function() {
-    document.getElementById('smsSettings').classList.toggle('hidden', this.value==='ntfy');
-  });
   document.getElementById('copyLink').addEventListener('click', () => {
     const input = document.getElementById('acctLink');
     input.select();
@@ -870,7 +872,7 @@ function renderSettingsView(container) {
   });
   document.getElementById('saveSettings').addEventListener('click', async () => {
     const method = document.getElementById('sMethod').value;
-    const s = {alertMethod:method, ntfyTopic:ACCOUNT.ntfyTopic, smsGatewayEmail:document.getElementById('sSms').value.trim()||undefined, cityWatches, scrapeIntervalMinutes:parseInt(document.getElementById('sScrapeInterval').value), alertCooldownMinutes:parseInt(document.getElementById('sAlertCooldown').value)};
+    const s = {alertMethod:method, ntfyTopic:ACCOUNT.ntfyTopic, cityWatches, scrapeIntervalMinutes:parseInt(document.getElementById('sScrapeInterval').value), alertCooldownMinutes:parseInt(document.getElementById('sAlertCooldown').value)};
     await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(s)});
     alert('Settings saved!');
   });

@@ -8,9 +8,9 @@ Cloudflare Worker that tracks resale ticket prices, stores price history, and se
 
 - Multi-user: each account gets a short numeric token, its own tracked events/settings, and an auto-generated ntfy topic — no passwords
 - Search and track any event on Ticketmaster
-- Monitors resale get-in prices via a Playwright scraper
+- Monitors resale get-in prices via a Playwright scraper (ticketdata.com), plus the SeatGeek and StubHub APIs
 - Price history charts per event
-- Alerts via ntfy.sh push notifications or SMS
+- Alerts by email (default) or ntfy.sh push notifications
 - City-level watch for newly announced events
 - Cron-triggered resale scrape, interval configurable from the dashboard
 
@@ -41,7 +41,11 @@ npx wrangler secret put RESEND_API_KEY    # sends account-recovery emails
 npx wrangler secret put SCRAPER_SECRET    # shared secret between the Worker and the GitHub Actions scraper
 npx wrangler secret put NTFY_TOKEN        # optional, for protected ntfy topics
 npx wrangler secret put GITHUB_PAT        # optional, to trigger the resale scraper
+npx wrangler secret put SEATGEEK_CLIENT_ID     # optional, free at seatgeek.com/account/develop
+npx wrangler secret put STUBHUB_CLIENT_ID      # optional, app credentials from developer.stubhub.com
+npx wrangler secret put STUBHUB_CLIENT_SECRET  #   (scope read:events)
 ```
+Each price source is skipped if its credentials aren't set.
 Add the same `SCRAPER_SECRET` value as a `SCRAPER_SECRET` repository secret in GitHub (Settings → Secrets and variables → Actions) — the scraper workflow won't authenticate without it.
 
 ### 5. Deploy
@@ -59,7 +63,7 @@ You'll get an alert when any tracked source drops to or below your target price.
 
 ### Resale prices (get-in scraper)
 
-Resale "get-in" prices are fetched by a Playwright scraper that runs via GitHub Actions across every account's tracked events. From the dashboard, click **Scrape Prices** on any tracked event to trigger it early. Requires a `GITHUB_PAT` secret with `repo` scope to dispatch the workflow, and `SCRAPER_SECRET` for the scraper to authenticate back to the Worker.
+Resale "get-in" prices are fetched by a Playwright scraper that runs via GitHub Actions across every account's tracked events. The scrape job runs on a **self-hosted runner** (the owner's Mac), because ticketdata.com's Cloudflare check blocks GitHub's hosted runners; register one under repo Settings → Actions → Runners and start it with `./svc.sh install && ./svc.sh start`. SeatGeek and StubHub prices are polled directly by the Worker's cron (same per-account interval) and don't need the runner. From the dashboard, click **Scrape Prices** on any tracked event to trigger it early. Requires a `GITHUB_PAT` secret with `repo` scope to dispatch the workflow, and `SCRAPER_SECRET` for the scraper to authenticate back to the Worker.
 
 ## API
 
@@ -91,6 +95,6 @@ Opens `http://localhost:8787`.
 - **Runtime:** Cloudflare Workers (TypeScript)
 - **Storage:** Cloudflare KV — every key is scoped under a `u:{token}:` prefix per account (price history, watched events, settings); a small set of `account:*`/`email:*` keys map tokens to accounts
 - **Accounts:** short numeric token issued at signup, session kept via an HTTP-only cookie; email-based recovery via Resend; per-IP rate limiting on signup/recovery/account-lookup
-- **Price source:** Playwright scraper (ticketdata.com) for resale get-in prices, authenticated to the Worker via a shared `SCRAPER_SECRET`; Ticketmaster Discovery API is used only for event search/tracking, not price polling
-- **Alerts:** ntfy.sh push notifications (one auto-generated topic per account) and/or SMS carrier gateway
+- **Price sources:** SeatGeek and StubHub APIs, polled from the Worker cron; Playwright scraper (ticketdata.com) for resale get-in prices, authenticated to the Worker via a shared `SCRAPER_SECRET`; Ticketmaster Discovery API is used only for event search/tracking, not price polling
+- **Alerts:** email via Resend (default, to the account's address) or ntfy.sh push notifications (one auto-generated topic per account)
 - **Dashboard:** Server-rendered HTML + Chart.js, no separate static hosting needed

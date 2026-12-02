@@ -11,7 +11,12 @@ on:
   #   # Runs every 15 min. Actual scrape frequency is controlled from the dashboard
   #   # under Alerts & Settings → Resale Scrape Interval.
   #   - cron: "*/15 * * * *"
-  workflow_dispatch: {}      # Also triggered from the dashboard "Scrape Prices" button
+  workflow_dispatch:         # Also triggered from the dashboard "Scrape Prices" button
+    inputs:
+      probe_performer:
+        description: "Connectivity check only: performer slug to load (e.g. ariana-grande). Leave blank for a normal scrape."
+        required: false
+        default: ""
 
 jobs:
   check:
@@ -28,8 +33,16 @@ jobs:
   scrape:
     needs: check
     if: github.event_name == 'workflow_dispatch' || needs.check.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
+    # Runs on a self-hosted runner (owner's Mac): ticketdata.com's Cloudflare
+    # check challenges GitHub's datacenter IPs but not a residential one.
+    # The Mac must be awake with the runner service running for jobs to pick up.
+    runs-on: [self-hosted, macOS]
     timeout-minutes: 30
+    # Only one scrape at a time on the Mac; if it was asleep, queued cron
+    # runs collapse to a single pending one instead of piling up.
+    concurrency:
+      group: scrape
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -39,19 +52,13 @@ jobs:
           cache: npm
           cache-dependency-path: scraper/package-lock.json
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('scraper/package.json') }}
-
       - name: Install dependencies
         working-directory: scraper
         run: npm ci
 
       - name: Install Playwright browsers
         working-directory: scraper
-        run: npx playwright install chromium --with-deps
+        run: npx playwright install chromium   # no-op when already installed locally
 
       - name: Run price scraper
         working-directory: scraper
@@ -59,6 +66,7 @@ jobs:
           WORKER_URL: ${{ secrets.WORKER_URL }}
           SCRAPER_SECRET: ${{ secrets.SCRAPER_SECRET }}
           TRIGGER_EVENT: ${{ github.event_name }}
+          PROBE_PERFORMER: ${{ inputs.probe_performer }}
         run: npm run scrape
 
       - name: Upload debug screenshots

@@ -22,8 +22,9 @@ Loaded via Google Fonts ([src/dashboard.ts:51](src/dashboard.ts#L51)).
 | `#7a5694` | Link hover | `a:hover`, `.si-genre` text |
 | `#8a7699` | Secondary/muted text — labels, subtitles, timestamps | `.subtitle`, `.card-label`, `.card-sub`, `.tab`, `.form-group label`, `.si-detail`, chart axis ticks & legend |
 | `#7a4d9e` | Resale Get-In chart line; hero title gradient start | chart `colors['get-in']`, `.hero h1 .grad` gradient |
+| `#5a9e8c` | SeatGeek chart line | chart `colors['seatgeek']` |
 | `#a090b8` | Past/expired event title (deemphasized) | past-event accordion title |
-| `#c47a9e` | Hero title gradient end | `.hero h1 .grad` |
+| `#c47a9e` | Hero title gradient end; StubHub chart line | `.hero h1 .grad`, chart `colors['stubhub']` |
 
 ## Pink family (accent)
 

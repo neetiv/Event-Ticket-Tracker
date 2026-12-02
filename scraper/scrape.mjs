@@ -111,7 +111,33 @@ async function postToWorker(token, price, failure) {
   }
 }
 
+// Connectivity check: load one performer page and report whether it
+// rendered or got stuck on Cloudflare's bot check. Doesn't touch the Worker,
+// so it works even when no account has tracked events.
+async function probe(performer) {
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    viewport: { width: 1280, height: 800 },
+  });
+  const page = await context.newPage();
+  const url = `https://www.ticketdata.com/performer/${performer}`;
+  const resp = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+  await page.waitForTimeout(10000);
+  const title = await page.title();
+  const links = await page.evaluate(() => document.querySelectorAll('a[href*="/events/"]').length);
+  console.log(`PROBE ${url}\n  initial status: ${resp?.status()}\n  title: ${title}\n  event links: ${links}`);
+  await page.screenshot({ path: "debug-probe.png" }).catch(() => {});
+  await browser.close();
+  if (links === 0) {
+    console.error("PROBE RESULT: BLOCKED (no event rows rendered — likely Cloudflare challenge)");
+    process.exit(1);
+  }
+  console.log("PROBE RESULT: OK");
+}
+
 async function main() {
+  if (process.env.PROBE_PERFORMER) return probe(process.env.PROBE_PERFORMER);
   console.log("Fetching watches from", WORKER_URL);
   const watchesRes = await fetch(`${WORKER_URL}/api/scraper/watches`, { headers: AUTH_HEADERS });
   if (!watchesRes.ok) {

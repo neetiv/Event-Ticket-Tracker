@@ -1,5 +1,5 @@
 import { Env, WatchedEvent, PriceSnapshot, UserSettings } from "./types";
-import { getLastAlertTime, setLastAlertTime, getLastAlertPrice, setLastAlertPrice, getSettings, logNtfyAttempt, getNtfyQuotaExhausted, setNtfyQuotaExhausted } from "./storage";
+import { getAccountByToken, getLastAlertTime, setLastAlertTime, getLastAlertPrice, setLastAlertPrice, getSettings, logNtfyAttempt, getNtfyQuotaExhausted, setNtfyQuotaExhausted } from "./storage";
 
 function formatLogTime(d: Date): string {
   const mm = String(d.getMonth() + 1).padStart(2, "0");
@@ -23,7 +23,6 @@ export async function checkAndAlert(
   if (snapshot.minPrice > event.maxPrice) return;
 
   const settings = await getSettings(env, token);
-  if (!settings.ntfyTopic && settings.alertMethod !== "sms") return;
 
   // Only alert when there's actually something new to say — the price
   // changed since the last alert, not just "still qualifies." This is what
@@ -66,20 +65,13 @@ export async function checkAndAlert(
     return;
   }
 
-  const method = settings.alertMethod || "ntfy";
-  const results = await Promise.all([
-    (method === "ntfy" || method === "both") && settings.ntfyTopic
-      ? sendNtfy(env, token, event.slug, settings.ntfyTopic, env.NTFY_TOKEN, title, body, snapshot.url, snapshot.minPrice <= event.maxPrice * 0.85 ? "urgent" : "high")
-      : null,
-    (method === "sms" || method === "both") && settings.smsGatewayEmail
-      ? sendSms(settings.smsGatewayEmail, title, snapshot.url)
-      : null,
-  ]);
+  const sent = await deliverAlert(env, token, settings, event.slug, title, body, snapshot.url,
+    snapshot.minPrice <= event.maxPrice * 0.85 ? "urgent" : "high");
 
   // Only mark this alert as delivered (and start the cooldown) if a channel
   // actually confirmed success — a silently-dropped ntfy 429 used to still
   // log "Alert sent" and suppress the next real attempt.
-  if (!results.some((r) => r === true)) {
+  if (!sent) {
     console.error(`Alert FAILED to send: ${event.slug} at $${snapshot.minPrice} — will retry on next scrape`);
     return;
   }
@@ -115,15 +107,7 @@ export async function notifyNewEvents(
     return;
   }
 
-  const method = settings.alertMethod || "ntfy";
-  await Promise.all([
-    (method === "ntfy" || method === "both") && settings.ntfyTopic
-      ? sendNtfy(env, token, `city-watch:${city}:${category}`, settings.ntfyTopic, env.NTFY_TOKEN, title, body, clickUrl, "default")
-      : Promise.resolve(),
-    (method === "sms" || method === "both") && settings.smsGatewayEmail
-      ? sendSms(settings.smsGatewayEmail, title, clickUrl)
-      : Promise.resolve(),
-  ]);
+  await deliverAlert(env, token, settings, `city-watch:${city}:${category}`, title, body, clickUrl, "default");
 
   console.log(`New events alert: ${city}/${category} — ${events.length} events`);
 }
@@ -147,15 +131,19 @@ export async function notifyScrapeIssue(
     return;
   }
 
-  const method = settings.alertMethod || "ntfy";
-  await Promise.all([
-    (method === "ntfy" || method === "both") && settings.ntfyTopic
-      ? sendNtfy(env, token, `scrape-status:${event.slug}`, settings.ntfyTopic, env.NTFY_TOKEN, title, body, event.url, "default")
-      : Promise.resolve(),
-    (method === "sms" || method === "both") && settings.smsGatewayEmail
-      ? sendSms(settings.smsGatewayEmail, title, event.url)
-      : Promise.resolve(),
-  ]);
+  await deliverAlert(env, token, settings, `scrape-status:${event.slug}`, title, body, event.url, "default");
+}
+
+// Sends via the account's chosen channel: email (default) to the address
+// the account signed up with, or ntfy push to its auto-generated topic.
+async function deliverAlert(env: Env, token: string, settings: UserSettings, logSlug: string, title: string, body: string, url: string, priority: string): Promise<boolean> {
+  if (settings.alertMethod === "ntfy") {
+    if (!settings.ntfyTopic) return false;
+    return sendNtfy(env, token, logSlug, settings.ntfyTopic, env.NTFY_TOKEN, title, body, url, priority);
+  }
+  const account = await getAccountByToken(env, token);
+  if (!account?.email) return false;
+  return sendAlertEmail(env, account.email, title, body, url);
 }
 
 export async function sendRecoveryEmail(env: Env, email: string, accountToken: string, dashboardUrl: string): Promise<boolean> {
@@ -239,7 +227,40 @@ async function sendNtfy(env: Env, accountToken: string, logSlug: string, topic: 
   return false;
 }
 
-async function sendSms(email: string, subject: string, url: string): Promise<boolean> {
-  console.log(`[SMS] ${email}: "${subject}" — ${url}`);
-  return true;
+function escapeHtml(str: string): string {
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+async function sendAlertEmail(env: Env, to: string, subject: string, body: string, url: string): Promise<boolean> {
+  if (!env.RESEND_API_KEY) {
+    console.error("Cannot send alert email: RESEND_API_KEY not configured");
+    return false;
+  }
+  const html =
+    `<p>${escapeHtml(body).replace(/\n/g, "<br>")}</p>` +
+    (url ? `<p><a href="${escapeHtml(url)}">View tickets &rarr;</a></p>` : "");
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: "Event Ticket Tracker <onboarding@resend.dev>",
+        to: [to],
+        subject,
+        text: url ? `${body}\n\n${url}` : body,
+        html,
+      }),
+    });
+    if (!res.ok) {
+      console.error(`Resend alert error: ${res.status} ${await res.text().catch(() => "")}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error(`Resend alert request failed: ${(err as Error).message}`);
+    return false;
+  }
 }

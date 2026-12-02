@@ -39,7 +39,7 @@ export async function createAccount(env: Env, email: string): Promise<Account> {
   await Promise.all([
     env.PRICE_DATA.put(`account:${token}`, JSON.stringify(account)),
     env.PRICE_DATA.put(`email:${email.toLowerCase()}`, token),
-    saveSettings(env, token, { alertMethod: "ntfy", ntfyTopic: account.ntfyTopic }),
+    saveSettings(env, token, { alertMethod: "email", ntfyTopic: account.ntfyTopic }),
     appendAccountIndex(env, token),
   ]);
 
@@ -134,10 +134,16 @@ export async function getSettings(env: Env, token: string): Promise<UserSettings
   const val = await env.PRICE_DATA.get(`u:${token}:settings`);
   if (val) {
     const parsed = JSON.parse(val);
-    if (!parsed.alertMethod) parsed.alertMethod = "ntfy";
+    // SMS was dropped in favor of email. Migrate legacy values on read:
+    // "sms" → email (closest equivalent), "both" → ntfy (keeps the push
+    // channel they already rely on). Missing → email, the new default.
+    if (parsed.alertMethod === "sms") parsed.alertMethod = "email";
+    else if (parsed.alertMethod === "both") parsed.alertMethod = "ntfy";
+    else if (parsed.alertMethod !== "ntfy") parsed.alertMethod = "email";
+    delete parsed.smsGatewayEmail;
     return parsed;
   }
-  return { alertMethod: "ntfy", ntfyTopic: "" };
+  return { alertMethod: "email", ntfyTopic: "" };
 }
 
 export async function saveSettings(env: Env, token: string, settings: UserSettings): Promise<void> {
@@ -206,6 +212,17 @@ export async function getLastScrapeTime(env: Env, token: string): Promise<number
 
 export async function setLastScrapeTime(env: Env, token: string): Promise<void> {
   await env.PRICE_DATA.put(`u:${token}:meta:lastScrape`, String(Date.now()), { expirationTtl: TTL_SECONDS });
+}
+
+// API-based sources (SeatGeek) poll from the Worker itself, on their own
+// clock, independent of the Playwright scraper's lastScrape.
+export async function getLastApiPollTime(env: Env, token: string): Promise<number | null> {
+  const val = await env.PRICE_DATA.get(`u:${token}:meta:lastApiPoll`);
+  return val ? parseInt(val) : null;
+}
+
+export async function setLastApiPollTime(env: Env, token: string): Promise<void> {
+  await env.PRICE_DATA.put(`u:${token}:meta:lastApiPoll`, String(Date.now()), { expirationTtl: TTL_SECONDS });
 }
 
 export async function getPriceHistory(env: Env, token: string, slug: string, source: string): Promise<PriceSnapshot[]> {
