@@ -268,7 +268,6 @@ const SOURCE_LABELS = ${JSON.stringify(SOURCE_LABELS)};
 // or saving a tracked event, settings changes) keep you on the same tab
 // instead of bouncing back to Explore.
 let activeView = sessionStorage.getItem('activeView') || '_search';
-if (activeView === '_tracked' && WATCHES.length === 0) activeView = '_search';
 let chart = null;
 
 function init() {
@@ -288,9 +287,8 @@ function qtyLabel(n) { return n > 0 ? n+' ticket'+(n===1?'':'s') : 'any # of tic
 function renderTabs() {
   const c = document.getElementById('tabs');
   let html = '<button class="tab'+(activeView==='_search'?' active':'')+'" data-view="_search">&#127804; Explore Events</button>';
-  if (WATCHES.length > 0) {
-    html += '<button class="tab'+(activeView==='_tracked'?' active':'')+'" data-view="_tracked">&#127804; Tracked ('+WATCHES.length+')</button>';
-  }
+  // Always shown (even at 0) so removing your last event doesn't make the tab vanish.
+  html += '<button class="tab'+(activeView==='_tracked'?' active':'')+'" data-view="_tracked">&#127804; Tracked ('+WATCHES.length+')</button>';
   html += '<button class="tab'+(activeView==='_alerts'?' active':'')+'" data-view="_alerts">&#127804; Alerts &amp; Settings</button>';
   c.innerHTML = html;
   c.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
@@ -433,7 +431,7 @@ function trackEvent(event) {
 // =============== TRACKED VIEW ===============
 function renderTrackedView(container) {
   if (WATCHES.length === 0) {
-    container.innerHTML = '<div class="empty">No events tracked yet. Search and track events from the Explore tab.</div>';
+    container.innerHTML = '<div class="empty">No events tracked right now. Search and track events from the Explore Events tab.</div>';
     return;
   }
 
