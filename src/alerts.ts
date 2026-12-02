@@ -102,7 +102,7 @@ export async function notifyNewEvents(
     })
     .join("\n") + (events.length > 5 ? `\n...and ${events.length - 5} more` : "");
 
-  const clickUrl = events[0].url || `https://www.ticketmaster.com/search?q=${encodeURIComponent(category + " " + city)}`;
+  const clickUrl = events[0].url || `https://seatgeek.com/search?search=${encodeURIComponent(category + " " + city)}`;
 
   if (env.DRY_RUN === "true") {
     console.log(`[DRY RUN] New events: ${title}\n${body}`);

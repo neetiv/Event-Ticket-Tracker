@@ -1,5 +1,5 @@
 import { WatchedEvent } from "../types";
-import { resolveGeo } from "./ticketmaster";
+import { resolveGeo } from "../geo";
 
 // SeatGeek Platform API — free client_id from https://seatgeek.com/account/develop.
 // Each event carries a `stats` block whose lowest_price is the cheapest
@@ -11,7 +11,11 @@ interface SeatGeekEvent {
   title: string;
   url: string;
   datetime_utc: string;
-  venue?: { name?: string; city?: string };
+  type?: string;
+  description?: string;
+  venue?: { name?: string; city?: string; state?: string };
+  performers?: { name?: string; image?: string | null; images?: Record<string, string>; genres?: { name?: string }[] }[];
+  taxonomies?: { name?: string }[];
   stats?: {
     lowest_price?: number | null;
     lowest_sg_base_price?: number | null;
@@ -74,7 +78,35 @@ async function search(params: Record<string, string>, clientId: string): Promise
   return data.events || [];
 }
 
+async function priceResult(e: SeatGeekEvent): Promise<SeatGeekResult> {
+  const p = bestPrice(e);
+  if (!p) {
+    console.log(`SeatGeek event ${e.id} has no price; stats=${JSON.stringify(e.stats)}`);
+    return {
+      price: null,
+      note: `Found the show on SeatGeek, but its API isn't sharing a price for it (stats sent: ${filledStats(e)})`,
+      url: e.url,
+    };
+  }
+  return { price: Math.round(p.value), url: e.url, priceType: p.type };
+}
+
 export async function fetchSeatGeekPrice(watch: WatchedEvent, clientId: string): Promise<SeatGeekResult> {
+  // Tracked from SeatGeek search: we know the exact event, no matching needed.
+  if (watch.seatgeekId) {
+    const res = await fetch(`${BASE_URL}/${watch.seatgeekId}?client_id=${encodeURIComponent(clientId)}`, {
+      headers: { "User-Agent": "Event-Ticket-Tracker/1.0" },
+    });
+    if (res.status === 404) return { price: null, note: "This event is no longer listed on SeatGeek" };
+    if (!res.ok) {
+      console.error(`SeatGeek error ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+      throw new Error(`SeatGeek error ${res.status}${res.status === 401 || res.status === 403 ? " (check SEATGEEK_CLIENT_ID)" : ""}`);
+    }
+    return priceResult((await res.json()) as SeatGeekEvent);
+  }
+
+  // Older watches (tracked from Ticketmaster search): find it by performer,
+  // date and venue.
   const eventTime = new Date(watch.date).getTime();
   if (isNaN(eventTime)) throw new Error("event has no valid date");
   // ±36h window absorbs UTC-vs-local date mismatches in stored event dates.
@@ -117,75 +149,88 @@ export async function fetchSeatGeekPrice(watch: WatchedEvent, clientId: string):
     const seen = events.slice(0, 2).map((e) => `${e.venue?.name || "?"}, ${e.venue?.city || "?"}`).join("; ");
     return { price: null, note: `SeatGeek has ${events.length} show(s) near this date, none at this venue (saw: ${seen})` };
   }
-  const p = bestPrice(best);
-  if (!p) {
-    console.log(`SeatGeek matched event ${best.id} but no price; stats=${JSON.stringify(best.stats)}`);
-    return {
-      price: null,
-      note: `Found the show on SeatGeek, but its API isn't sharing a price for it (stats sent: ${filledStats(best)})`,
-      url: best.url,
-    };
-  }
-  return { price: Math.round(p.value), url: best.url, priceType: p.type };
+  return priceResult(best);
 }
 
-// ---------- Search filtering ----------
-// Marks which Ticketmaster search results SeatGeek also lists, using one or
-// two SeatGeek requests for the whole result set (not one per result), so the
-// Explore tab can hide events we'd never be able to price.
+// ---------- Event search (Explore tab, city alerts) ----------
 
-interface SearchLike { eventId: string; date: string; venue: string; city: string }
-
-function sameEvent(e: SeatGeekEvent, r: SearchLike): boolean {
-  const t = new Date(r.date).getTime();
-  if (isNaN(t)) return false;
-  const hoursOff = Math.abs(new Date(e.datetime_utc + "Z").getTime() - t) / 3_600_000;
-  if (hoursOff > 36) return false; // also absorbs date-only / local-vs-UTC dates
-  const venue = norm(r.venue).slice(0, 10);
-  const city = norm(r.city);
-  return (!!venue && norm(e.venue?.name || "").includes(venue)) || (!!city && norm(e.venue?.city || "") === city);
+export interface SearchResult {
+  name: string;
+  eventId: string; // SeatGeek event id, as a string
+  seatgeekId: number;
+  date: string;
+  venue: string;
+  city: string;
+  state: string;
+  url: string;
+  minPrice: number | null;
+  maxPrice: number | null;
+  imageUrl: string | null;
+  genre: string | null;
+  segment: string | null;
+  info: string | null;
 }
 
-export async function annotateSearchWithSeatGeek<T extends SearchLike>(
-  results: T[],
-  clientId: string,
+// Dashboard category → SeatGeek taxonomy.
+const CATEGORY_TAXONOMY: Record<string, string> = {
+  Music: "concert",
+  Sports: "sports",
+  "Arts & Theatre": "theater",
+  Comedy: "comedy",
+};
+const TAXONOMY_LABEL: Record<string, string> = {
+  concert: "Music", sports: "Sports", theater: "Arts & Theatre", comedy: "Comedy",
+};
+
+export async function searchSeatGeekEvents(
   query: string,
-  city?: string
-): Promise<(T & { onSeatGeek?: boolean; seatgeekUrl?: string })[]> {
-  const times = results.map((r) => new Date(r.date).getTime()).filter((t) => !isNaN(t));
-  if (times.length === 0) return results;
-  const day = 24 * 60 * 60 * 1000;
-  const fmt = (t: number) => new Date(t).toISOString().slice(0, 19);
-  const base: Record<string, string> = {
-    "datetime_utc.gte": fmt(Math.min(...times) - 2 * day),
-    "datetime_utc.lte": fmt(Math.max(...times) + 2 * day),
-    per_page: "200",
+  clientId: string,
+  city?: string,
+  category?: string
+): Promise<SearchResult[]> {
+  const params: Record<string, string> = {
+    per_page: "40",
+    sort: "datetime_utc.asc",
+    "datetime_utc.gte": new Date().toISOString().slice(0, 19),
   };
   const q = query.trim();
-  if (q && q !== "events") base.q = q;
+  if (q && q !== "events") params.q = q;
   if (city) {
     const geo = resolveGeo(city);
     if (geo.latlong) {
       const [lat, lon] = geo.latlong.split(",");
-      Object.assign(base, { lat, lon, range: "50mi" });
+      Object.assign(params, { lat, lon, range: "50mi" });
     } else {
-      base["venue.city"] = city;
+      params["venue.city"] = city;
     }
   }
-  if (!base.q && !city) return results; // nothing to scope SeatGeek's search by
-
-  let events: SeatGeekEvent[] = [];
-  try {
-    events = await search(base, clientId);
-    if (events.length === 200) events = events.concat(await search({ ...base, page: "2" }, clientId));
-  } catch (err) {
-    // Don't hide anything if SeatGeek is down; just leave results unmarked.
-    console.error(`SeatGeek search annotate failed: ${(err as Error).message}`);
-    return results;
+  if (category && category !== "all" && CATEGORY_TAXONOMY[category]) {
+    params["taxonomies.name"] = CATEGORY_TAXONOMY[category];
   }
 
-  return results.map((r) => {
-    const match = events.find((e) => sameEvent(e, r));
-    return { ...r, onSeatGeek: !!match, seatgeekUrl: match?.url };
-  });
+  const events = await search(params, clientId);
+  return events
+    .filter((e) => !/\bparking\b/i.test(e.title || ""))
+    .map((e) => {
+      const perf = e.performers?.[0];
+      const st = e.stats || {};
+      const tax = e.taxonomies?.[0]?.name || "";
+      const low = [st.lowest_price, st.lowest_sg_base_price].find((v) => typeof v === "number" && v > 0) ?? null;
+      return {
+        name: e.title,
+        eventId: String(e.id),
+        seatgeekId: e.id,
+        date: e.datetime_utc ? e.datetime_utc + "Z" : "",
+        venue: e.venue?.name || "Unknown",
+        city: e.venue?.city || "",
+        state: e.venue?.state || "",
+        url: e.url,
+        minPrice: low,
+        maxPrice: null,
+        imageUrl: perf?.images?.huge || perf?.image || null,
+        genre: perf?.genres?.[0]?.name || null,
+        segment: TAXONOMY_LABEL[tax] || (tax ? tax.charAt(0).toUpperCase() + tax.slice(1) : null),
+        info: e.description || null,
+      };
+    });
 }

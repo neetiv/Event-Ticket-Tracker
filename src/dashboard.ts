@@ -258,7 +258,7 @@ function buildHtml(watchData: any[], settings: any, account: Account, cfg: { con
   <div id="view"></div>
 
   <div class="footer">
-    &#127800; Powered by Ticketmaster Discovery API &middot; Prices may not reflect all resale listings &#127800;
+    &#127800; Powered by the SeatGeek API &middot; Prices may not reflect all resale listings &#127800;
   </div>
 
 <script>
@@ -351,11 +351,7 @@ async function doSearch() {
     const res = await fetch(url);
     const data = await res.json();
     if (!data.results?.length) { box.innerHTML = '<div class="empty">No events found. Try different search terms.</div>'; return; }
-    // Results SeatGeek doesn't list can't be price-tracked, so hide them
-    // behind a link. onSeatGeek === undefined means we couldn't check: show.
-    const shown = data.results.filter(r => r.onSeatGeek !== false);
-    const hidden = data.results.filter(r => r.onSeatGeek === false);
-    renderSearchResults(box, shown, hidden);
+    renderSearchResults(box, data.results, []);
   } catch(e) { box.innerHTML = '<div class="empty">Search failed.</div>'; }
 }
 
@@ -378,7 +374,7 @@ function renderSearchResults(box, shown, hidden) {
       const genre = r.genre && r.genre !== 'Undefined' ? '<span class="si-genre">'+r.genre+'</span>' : '';
       const cityState = (r.city||'')+(r.state?', '+r.state:'');
       const loc = r.venue+(cityState?'; '+cityState:'');
-      const isTracked = WATCHES.some(w => w.ticketmasterEventId === r.eventId);
+      const isTracked = WATCHES.some(w => (r.seatgeekId && w.seatgeekId === r.seatgeekId) || w.ticketmasterEventId === r.eventId);
       const hasInfo = r.info && r.info.length > 0;
       const infoData = hasInfo ? ' data-info="'+encodeURIComponent(r.info)+'" data-ename="'+encodeURIComponent(r.name)+'"' : '';
       const infoIcon = hasInfo ? ' <span style="font-size:.7em;opacity:.6" title="Click for details">&#8505;&#65039;</span>' : '';
@@ -434,11 +430,11 @@ function trackEvent(event) {
       date: event.date || new Date().toISOString(),
       venue: event.venue || '',
       city: (event.city||'')+(event.state?', '+event.state:''),
-      ticketmasterEventId: event.eventId,
+      seatgeekId: event.seatgeekId,
       ticketsWanted: parseQty(document.getElementById('trackQty').value),
       maxPrice: parseInt(document.getElementById('trackPrice').value) || 100,
       alertsEnabled: true,
-      url: event.url || 'https://www.ticketmaster.com/event/'+event.eventId,
+      url: event.url || ('https://seatgeek.com/e/events/'+event.eventId),
     };
     const confirmBtn = document.getElementById('trackConfirm');
     const cancelBtn = document.getElementById('trackCancel');
@@ -731,7 +727,7 @@ function renderEventView(container, event) {
 
   container.innerHTML =
     '<div class="info-row"><span class="info-detail">'+event.venue+', '+event.city+' &middot; '+dateStr+' &middot; '+daysLeft+' days &middot; '+qtyLabel(event.ticketsWanted||0)+'</span>'+badge+'</div>'+
-    (event.url?'<div style="margin-bottom:12px"><a href="'+event.url+'" target="_blank" class="btn btn-primary btn-sm">View on Ticketmaster</a></div>':'')+
+    (event.url?'<div style="margin-bottom:12px"><a href="'+event.url+'" target="_blank" class="btn btn-primary btn-sm">View event</a></div>':'')+
     '<div class="cards">'+cardsHtml+'</div>'+
     '<div class="chart-box"><canvas id="priceChart"></canvas></div>'+
     '<div class="panel">'+

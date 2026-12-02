@@ -1,5 +1,5 @@
-const BASE_URL = "https://app.ticketmaster.com/discovery/v2/events";
-
+// City name / shorthand → "lat,lon", so searches for "LA", "NYC", "SEA" etc.
+// can use a radius instead of an exact city-name match.
 const CITY_COORDS: Record<string, string> = {
   "los angeles": "34.0522,-118.2437", la: "34.0522,-118.2437",
   "new york": "40.7128,-74.0060", nyc: "40.7128,-74.0060", ny: "40.7128,-74.0060",
@@ -52,81 +52,4 @@ export function resolveGeo(input: string): { latlong?: string; city?: string } {
   const coords = CITY_COORDS[lower];
   if (coords) return { latlong: coords };
   return { city: input };
-}
-
-export interface SearchResult {
-  name: string;
-  eventId: string;
-  date: string;
-  venue: string;
-  city: string;
-  state: string;
-  url: string;
-  minPrice: number | null;
-  maxPrice: number | null;
-  imageUrl: string | null;
-  genre: string | null;
-  segment: string | null;
-  info: string | null;
-}
-
-export async function searchEvents(
-  query: string,
-  apiKey: string,
-  city?: string,
-  category?: string
-): Promise<SearchResult[]> {
-  const params = new URLSearchParams({
-    apikey: apiKey,
-    keyword: query,
-    size: "40",
-    sort: "date,asc",
-  });
-  if (city) {
-    const geo = resolveGeo(city);
-    if (geo.latlong) {
-      params.set("latlong", geo.latlong);
-      params.set("radius", "50");
-      params.set("unit", "miles");
-    } else {
-      params.set("city", geo.city!);
-    }
-  }
-  if (category && category !== "all") {
-    params.set("classificationName", category);
-  }
-
-  const res = await fetch(`${BASE_URL}.json?${params}`);
-  if (!res.ok) return [];
-
-  const data: any = await res.json();
-  const allEvents = data?._embedded?.events || [];
-  const seen = new Set<string>();
-  const events = allEvents.filter((e: any) => {
-    if (seen.has(e.id)) return false;
-    seen.add(e.id);
-    return true;
-  });
-
-  return events.map((e: any) => {
-    const venue = e._embedded?.venues?.[0];
-    const ranges = e.priceRanges;
-    const img = e.images?.find((i: any) => i.width > 300 && i.ratio === "16_9");
-    const classification = e.classifications?.[0];
-    return {
-      name: e.name,
-      eventId: e.id,
-      date: e.dates?.start?.dateTime || e.dates?.start?.localDate || "",
-      venue: venue ? venue.name : "Unknown",
-      city: venue?.city?.name || "",
-      state: venue?.state?.stateCode || "",
-      url: e.url || "",
-      minPrice: ranges?.length > 0 ? Math.min(...ranges.map((r: any) => r.min)) : null,
-      maxPrice: ranges?.length > 0 ? Math.max(...ranges.map((r: any) => r.max)) : null,
-      imageUrl: img?.url || e.images?.[0]?.url || null,
-      genre: classification?.genre?.name || null,
-      segment: classification?.segment?.name || null,
-      info: e.info || e.pleaseNote || e.description || null,
-    };
-  });
 }

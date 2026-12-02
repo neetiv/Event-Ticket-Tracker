@@ -1,6 +1,5 @@
 import { Env, WatchedEvent } from "./types";
-import { searchEvents } from "./sources/ticketmaster";
-import { fetchSeatGeekPrice, annotateSearchWithSeatGeek } from "./sources/seatgeek";
+import { fetchSeatGeekPrice, searchSeatGeekEvents } from "./sources/seatgeek";
 import {
   savePrice, getWatches, addWatch, removeWatch, getSettings, saveSettings,
   getLastApiPollTime, setLastApiPollTime, setSourceStatus, getNtfyLog,
@@ -61,16 +60,23 @@ async function requireAccount(request: Request, env: Env): Promise<string | null
 
 async function checkNewEvents(env: Env, token: string): Promise<void> {
   const settings = await getSettings(env, token);
-  if (!settings.cityWatches?.length) return;
+  if (!settings.cityWatches?.length || !env.SEATGEEK_CLIENT_ID) return;
 
   for (const cw of settings.cityWatches) {
     if (!cw.enabled) continue;
 
     for (const category of cw.categories) {
-      const results = await searchEvents("", env.TICKETMASTER_API_KEY, cw.city, category);
-      const seenKey = `u:${token}:seen:${cw.city.toLowerCase()}:${category.toLowerCase()}`;
+      const results = await searchSeatGeekEvents("", env.SEATGEEK_CLIENT_ID, cw.city, category);
+      // ":sg" — SeatGeek ids, kept apart from the old Ticketmaster seen-list.
+      const seenKey = `u:${token}:seen:sg:${cw.city.toLowerCase()}:${category.toLowerCase()}`;
       const seenVal = await env.PRICE_DATA.get(seenKey);
-      const seenIds: string[] = seenVal ? JSON.parse(seenVal) : [];
+      if (seenVal === null) {
+        // First run for this watch (or first since switching to SeatGeek):
+        // record what's already listed without alerting on all of it.
+        await env.PRICE_DATA.put(seenKey, JSON.stringify(results.map((r) => r.eventId).slice(-500)), { expirationTtl: 90 * 24 * 60 * 60 });
+        continue;
+      }
+      const seenIds: string[] = JSON.parse(seenVal);
       const seenSet = new Set(seenIds);
 
       const newEvents = results.filter((r) => !seenSet.has(r.eventId));
@@ -223,12 +229,12 @@ export default {
       const q = url.searchParams.get("q") || "";
       const city = url.searchParams.get("city") || undefined;
       const category = url.searchParams.get("category") || undefined;
-      if (!env.TICKETMASTER_API_KEY) return json({ error: "API key not set" }, 500);
-      const results = await searchEvents(q, env.TICKETMASTER_API_KEY, city, category);
-      // Mark which results SeatGeek lists, so the dashboard can hide the
-      // ones we couldn't track a price for.
-      if (!env.SEATGEEK_CLIENT_ID) return json({ results });
-      return json({ results: await annotateSearchWithSeatGeek(results, env.SEATGEEK_CLIENT_ID, q, city) });
+      if (!env.SEATGEEK_CLIENT_ID) return json({ error: "SEATGEEK_CLIENT_ID not set" }, 500);
+      try {
+        return json({ results: await searchSeatGeekEvents(q, env.SEATGEEK_CLIENT_ID, city, category) });
+      } catch (err) {
+        return json({ error: (err as Error).message, results: [] }, 502);
+      }
     }
 
     if (path === "/api/watches" && request.method === "GET") return json({ watches: await getWatches(env, token) });
