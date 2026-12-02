@@ -11,53 +11,73 @@ interface SeatGeekEvent {
   url: string;
   datetime_utc: string;
   venue?: { name?: string; city?: string };
-  stats?: { lowest_price?: number | null };
+  stats?: {
+    lowest_price?: number | null;
+    lowest_sg_base_price?: number | null;
+    lowest_price_good_deals?: number | null;
+    listing_count?: number | null;
+  };
 }
+
+// found → a price; otherwise a human-readable reason shown on the card.
+export type SeatGeekResult = { price: number; url: string } | { price: null; note: string };
 
 function norm(s: string): string {
   return (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-// "Ariana Grande - The Eternal Sunshine Tour" → "Ariana Grande"
+// "Olivia Rodrigo: The Unraveled Tour" → "Olivia Rodrigo"
 function performerQuery(name: string): string {
   return name.split(/\s*[-–:|]\s*/)[0].trim();
 }
 
-export async function fetchSeatGeekPrice(
-  watch: WatchedEvent,
-  clientId: string
-): Promise<{ price: number; url: string } | null> {
-  const eventTime = new Date(watch.date).getTime();
-  if (isNaN(eventTime)) throw new Error("event has no valid date");
-  // ±36h window absorbs UTC-vs-local date mismatches in stored event dates.
-  const windowMs = 36 * 60 * 60 * 1000;
-  const fmt = (t: number) => new Date(t).toISOString().slice(0, 19);
+function slugify(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
 
-  const params = new URLSearchParams({
-    client_id: clientId,
-    q: performerQuery(watch.name),
-    "datetime_utc.gte": fmt(eventTime - windowMs),
-    "datetime_utc.lte": fmt(eventTime + windowMs),
-    per_page: "25",
-  });
+// SeatGeek doesn't always fill lowest_price for regular API keys; fall back
+// to the other "cheapest" fields it exposes before giving up.
+function cheapest(e: SeatGeekEvent): number | null {
+  const st = e.stats || {};
+  for (const v of [st.lowest_price, st.lowest_sg_base_price, st.lowest_price_good_deals]) {
+    if (typeof v === "number" && v > 0) return v;
+  }
+  return null;
+}
 
-  const res = await fetch(`${BASE_URL}?${params}`, {
-    headers: { "User-Agent": "Event-Ticket-Tracker/1.0" },
-  });
+async function search(params: Record<string, string>, clientId: string): Promise<SeatGeekEvent[]> {
+  const qs = new URLSearchParams({ client_id: clientId, per_page: "50", ...params });
+  const res = await fetch(`${BASE_URL}?${qs}`, { headers: { "User-Agent": "Event-Ticket-Tracker/1.0" } });
   if (!res.ok) {
     const body = (await res.text().catch(() => "")).slice(0, 200);
     console.error(`SeatGeek error ${res.status}: ${body}`);
     throw new Error(`SeatGeek error ${res.status}${res.status === 401 || res.status === 403 ? " (check SEATGEEK_CLIENT_ID)" : ""}`);
   }
   const data = (await res.json()) as { events?: SeatGeekEvent[] };
-  const events = data.events || [];
+  return data.events || [];
+}
+
+export async function fetchSeatGeekPrice(watch: WatchedEvent, clientId: string): Promise<SeatGeekResult> {
+  const eventTime = new Date(watch.date).getTime();
+  if (isNaN(eventTime)) throw new Error("event has no valid date");
+  // ±36h window absorbs UTC-vs-local date mismatches in stored event dates.
+  const windowMs = 36 * 60 * 60 * 1000;
+  const fmt = (t: number) => new Date(t).toISOString().slice(0, 19);
+  const when = { "datetime_utc.gte": fmt(eventTime - windowMs), "datetime_utc.lte": fmt(eventTime + windowMs) };
+  const performer = performerQuery(watch.name);
+
+  // Exact performer slug first (precise), then free-text search as a fallback.
+  let events = await search({ "performers.slug": slugify(performer), ...when }, clientId);
+  if (events.length === 0) events = await search({ q: performer, ...when }, clientId);
+  if (events.length === 0) {
+    return { price: null, note: `SeatGeek has no "${performer}" events near this date` };
+  }
 
   const venue = norm(watch.venue).slice(0, 10);
   const city = norm(watch.city.split(",")[0]);
 
-  // Same idea as the ticketdata matcher: score by venue, city and how close
-  // the start time is, and require at least a venue or city hit so a same-day
-  // show elsewhere on the tour isn't mistaken for this one.
+  // Score by venue, city and how close the start time is; require a venue or
+  // city hit so a same-week show elsewhere on the tour isn't mistaken for it.
   let best: SeatGeekEvent | null = null;
   let bestScore = 0;
   for (const e of events) {
@@ -70,7 +90,14 @@ export async function fetchSeatGeekPrice(
     if (score > bestScore) { bestScore = score; best = e; }
   }
 
-  const price = best?.stats?.lowest_price;
-  if (!best || price == null) return null;
+  if (!best) {
+    const seen = events.slice(0, 2).map((e) => `${e.venue?.name || "?"}, ${e.venue?.city || "?"}`).join("; ");
+    return { price: null, note: `SeatGeek has ${events.length} show(s) near this date, none at this venue (saw: ${seen})` };
+  }
+  const price = cheapest(best);
+  if (price == null) {
+    console.log(`SeatGeek matched event ${best.id} but no price; stats=${JSON.stringify(best.stats)}`);
+    return { price: null, note: `Found the show on SeatGeek (#${best.id}) but its API isn't sharing a price for it` };
+  }
   return { price, url: best.url };
 }
