@@ -1,6 +1,6 @@
 import { Env, WatchedEvent } from "./types";
 import { searchEvents } from "./sources/ticketmaster";
-import { fetchSeatGeekPrice } from "./sources/seatgeek";
+import { fetchSeatGeekPrice, annotateSearchWithSeatGeek } from "./sources/seatgeek";
 import {
   savePrice, getWatches, addWatch, removeWatch, getSettings, saveSettings,
   getLastApiPollTime, setLastApiPollTime, setSourceStatus, getNtfyLog,
@@ -224,7 +224,11 @@ export default {
       const city = url.searchParams.get("city") || undefined;
       const category = url.searchParams.get("category") || undefined;
       if (!env.TICKETMASTER_API_KEY) return json({ error: "API key not set" }, 500);
-      return json({ results: await searchEvents(q, env.TICKETMASTER_API_KEY, city, category) });
+      const results = await searchEvents(q, env.TICKETMASTER_API_KEY, city, category);
+      // Mark which results SeatGeek lists, so the dashboard can hide the
+      // ones we couldn't track a price for.
+      if (!env.SEATGEEK_CLIENT_ID) return json({ results });
+      return json({ results: await annotateSearchWithSeatGeek(results, env.SEATGEEK_CLIENT_ID, q, city) });
     }
 
     if (path === "/api/watches" && request.method === "GET") return json({ watches: await getWatches(env, token) });

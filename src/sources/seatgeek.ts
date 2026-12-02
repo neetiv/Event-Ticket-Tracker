@@ -1,4 +1,5 @@
 import { WatchedEvent } from "../types";
+import { resolveGeo } from "./ticketmaster";
 
 // SeatGeek Platform API — free client_id from https://seatgeek.com/account/develop.
 // Each event carries a `stats` block whose lowest_price is the cheapest
@@ -126,4 +127,65 @@ export async function fetchSeatGeekPrice(watch: WatchedEvent, clientId: string):
     };
   }
   return { price: Math.round(p.value), url: best.url, priceType: p.type };
+}
+
+// ---------- Search filtering ----------
+// Marks which Ticketmaster search results SeatGeek also lists, using one or
+// two SeatGeek requests for the whole result set (not one per result), so the
+// Explore tab can hide events we'd never be able to price.
+
+interface SearchLike { eventId: string; date: string; venue: string; city: string }
+
+function sameEvent(e: SeatGeekEvent, r: SearchLike): boolean {
+  const t = new Date(r.date).getTime();
+  if (isNaN(t)) return false;
+  const hoursOff = Math.abs(new Date(e.datetime_utc + "Z").getTime() - t) / 3_600_000;
+  if (hoursOff > 36) return false; // also absorbs date-only / local-vs-UTC dates
+  const venue = norm(r.venue).slice(0, 10);
+  const city = norm(r.city);
+  return (!!venue && norm(e.venue?.name || "").includes(venue)) || (!!city && norm(e.venue?.city || "") === city);
+}
+
+export async function annotateSearchWithSeatGeek<T extends SearchLike>(
+  results: T[],
+  clientId: string,
+  query: string,
+  city?: string
+): Promise<(T & { onSeatGeek?: boolean; seatgeekUrl?: string })[]> {
+  const times = results.map((r) => new Date(r.date).getTime()).filter((t) => !isNaN(t));
+  if (times.length === 0) return results;
+  const day = 24 * 60 * 60 * 1000;
+  const fmt = (t: number) => new Date(t).toISOString().slice(0, 19);
+  const base: Record<string, string> = {
+    "datetime_utc.gte": fmt(Math.min(...times) - 2 * day),
+    "datetime_utc.lte": fmt(Math.max(...times) + 2 * day),
+    per_page: "200",
+  };
+  const q = query.trim();
+  if (q && q !== "events") base.q = q;
+  if (city) {
+    const geo = resolveGeo(city);
+    if (geo.latlong) {
+      const [lat, lon] = geo.latlong.split(",");
+      Object.assign(base, { lat, lon, range: "50mi" });
+    } else {
+      base["venue.city"] = city;
+    }
+  }
+  if (!base.q && !city) return results; // nothing to scope SeatGeek's search by
+
+  let events: SeatGeekEvent[] = [];
+  try {
+    events = await search(base, clientId);
+    if (events.length === 200) events = events.concat(await search({ ...base, page: "2" }, clientId));
+  } catch (err) {
+    // Don't hide anything if SeatGeek is down; just leave results unmarked.
+    console.error(`SeatGeek search annotate failed: ${(err as Error).message}`);
+    return results;
+  }
+
+  return results.map((r) => {
+    const match = events.find((e) => sameEvent(e, r));
+    return { ...r, onSeatGeek: !!match, seatgeekUrl: match?.url };
+  });
 }

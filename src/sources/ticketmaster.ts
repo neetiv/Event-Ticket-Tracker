@@ -47,7 +47,7 @@ const CITY_COORDS: Record<string, string> = {
   london: "51.5074,-0.1278", lon: "51.5074,-0.1278", ldn: "51.5074,-0.1278",
 };
 
-function resolveGeo(input: string): { latlong?: string; city?: string } {
+export function resolveGeo(input: string): { latlong?: string; city?: string } {
   const lower = input.toLowerCase().trim();
   const coords = CITY_COORDS[lower];
   if (coords) return { latlong: coords };

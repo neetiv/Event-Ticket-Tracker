@@ -351,7 +351,26 @@ async function doSearch() {
     const res = await fetch(url);
     const data = await res.json();
     if (!data.results?.length) { box.innerHTML = '<div class="empty">No events found. Try different search terms.</div>'; return; }
-    box.innerHTML = '<div class="search-results">'+data.results.map(r => {
+    // Results SeatGeek doesn't list can't be price-tracked, so hide them
+    // behind a link. onSeatGeek === undefined means we couldn't check: show.
+    const shown = data.results.filter(r => r.onSeatGeek !== false);
+    const hidden = data.results.filter(r => r.onSeatGeek === false);
+    renderSearchResults(box, shown, hidden);
+  } catch(e) { box.innerHTML = '<div class="empty">Search failed.</div>'; }
+}
+
+function renderSearchResults(box, shown, hidden) {
+    const more = hidden.length
+      ? '<div style="text-align:center;margin:12px 0"><a href="#" id="showHidden" style="font-size:.82rem">'+
+          (shown.length ? 'Show '+hidden.length+' more' : 'Show '+hidden.length+' result'+(hidden.length===1?'':'s'))+
+          ' not listed on SeatGeek (prices can&rsquo;t be tracked)</a></div>'
+      : '';
+    if (!shown.length) {
+      box.innerHTML = '<div class="empty">None of these events are listed on SeatGeek yet, so their prices can&rsquo;t be tracked.</div>'+more;
+      document.getElementById('showHidden')?.addEventListener('click', ev => { ev.preventDefault(); renderSearchResults(box, hidden, []); });
+      return;
+    }
+    box.innerHTML = '<div class="search-results">'+shown.map(r => {
       const d = r.date ? new Date(r.date).toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : '';
       const price = r.minPrice ? '$'+r.minPrice+(r.maxPrice&&r.maxPrice!==r.minPrice?' – $'+r.maxPrice:'') : '';
       const img = r.imageUrl ? '<img class="si-img" src="'+r.imageUrl+'" alt="">' : '';
@@ -374,7 +393,7 @@ async function doSearch() {
           ? '<span class="badge badge-on">&#127800; Tracking</span>'
           : '<button class="btn btn-mint btn-sm" data-event="'+encodeURIComponent(JSON.stringify(r))+'">Track</button>')+
       '</div>';
-    }).join('')+'</div>';
+    }).join('')+'</div>'+more;
     box.querySelectorAll('button[data-event]').forEach(btn => {
       btn.addEventListener('click', () => trackEvent(JSON.parse(decodeURIComponent(btn.dataset.event))));
     });
@@ -383,7 +402,7 @@ async function doSearch() {
         showModal(decodeURIComponent(el.dataset.ename), decodeURIComponent(el.dataset.info));
       });
     });
-  } catch(e) { box.innerHTML = '<div class="empty">Search failed.</div>'; }
+    document.getElementById('showHidden')?.addEventListener('click', ev => { ev.preventDefault(); renderSearchResults(box, shown.concat(hidden), []); });
 }
 
 function trackEvent(event) {
