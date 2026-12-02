@@ -1,10 +1,10 @@
 import { Env, WatchedEvent } from "./types";
 import { searchEvents } from "./sources/ticketmaster";
 import { fetchSeatGeekPrice } from "./sources/seatgeek";
-import { fetchStubHubPrice } from "./sources/stubhub";
 import {
   savePrice, getWatches, addWatch, removeWatch, getSettings, saveSettings,
-  getLastScrapeTime, setLastScrapeTime, getLastApiPollTime, setLastApiPollTime, getScrapeBlocked, setScrapeBlocked, getNtfyLog,
+  getLastScrapeTime, setLastScrapeTime, getLastApiPollTime, setLastApiPollTime,
+  getMacScraperEnabled, setMacScraperEnabled, getScrapeBlocked, setScrapeBlocked, getNtfyLog,
   createAccount, getAccountByToken, getAccountByEmail, getAllAccountTokens,
 } from "./storage";
 import { checkAndAlert, notifyNewEvents, notifyScrapeIssue, sendRecoveryEmail } from "./alerts";
@@ -92,26 +92,31 @@ async function checkNewEvents(env: Env, token: string): Promise<void> {
   }
 }
 
-// Polls API-based price sources (SeatGeek, StubHub) for one account's
+// Polls API-based price sources (SeatGeek) for one account's
 // upcoming watches, straight from the Worker — no browser or GitHub runner
 // involved. `manual` = the user is actively engaging (button click, new or
 // edited watch): skip the interval check and bypass the alert cooldown.
-async function pollApiSources(env: Env, token: string, manual: boolean): Promise<void> {
+type ApiPollResult = { slug: string; source: string; price: number | null };
+
+async function pollApiSources(env: Env, token: string, manual: boolean): Promise<ApiPollResult[]> {
+  const results: ApiPollResult[] = [];
   // Each source is skipped unless its credentials are configured.
   const sources: { name: string; fetch: (w: WatchedEvent) => Promise<{ price: number; url: string } | null> }[] = [];
   if (env.SEATGEEK_CLIENT_ID) sources.push({ name: "seatgeek", fetch: (w) => fetchSeatGeekPrice(w, env.SEATGEEK_CLIENT_ID!) });
-  if (env.STUBHUB_CLIENT_ID && env.STUBHUB_CLIENT_SECRET) sources.push({ name: "stubhub", fetch: (w) => fetchStubHubPrice(env, w) });
-  if (sources.length === 0) return;
+  // StubHub (src/sources/stubhub.ts) is shelved for now — was unreliable.
+  // To re-enable, import fetchStubHubPrice and push { name: "stubhub", ... } here.
+  if (sources.length === 0) return results;
   if (!manual) {
     const [settings, last] = await Promise.all([getSettings(env, token), getLastApiPollTime(env, token)]);
     const intervalMs = (settings.scrapeIntervalMinutes ?? 60) * 60 * 1000;
-    if (last && Date.now() - last < intervalMs) return;
+    if (last && Date.now() - last < intervalMs) return results;
   }
   const now = Date.now();
   const watches = (await getWatches(env, token)).filter((w) => new Date(w.date).getTime() > now);
   for (const w of watches) for (const src of sources) {
     try {
       const found = await src.fetch(w);
+      results.push({ slug: w.slug, source: src.name, price: found?.price ?? null });
       if (!found) continue;
       const snap = {
         timestamp: Date.now(),
@@ -125,10 +130,12 @@ async function pollApiSources(env: Env, token: string, manual: boolean): Promise
       await savePrice(env, token, snap);
       await checkAndAlert(env, token, w, snap, manual);
     } catch (err) {
+      results.push({ slug: w.slug, source: src.name, price: null });
       console.error(`${src.name} poll failed for ${w.slug}: ${(err as Error).message}`);
     }
   }
   await setLastApiPollTime(env, token);
+  return results;
 }
 
 export default {
@@ -264,7 +271,14 @@ export default {
       return json({ ok: true, saved });
     }
 
+    // Polled every minute by the keep-awake helper on the owner's Mac, and by
+    // the workflow's check job. Not sensitive, so no auth.
+    if (path === "/api/mac-scraper/status" && request.method === "GET") {
+      return json({ enabled: await getMacScraperEnabled(env) });
+    }
+
     if (path === "/api/should-scrape" && request.method === "GET") {
+      if (!(await getMacScraperEnabled(env))) return json({ shouldRun: false, enabled: false });
       const tokens = await getAllAccountTokens(env);
       let shouldRun = false;
       for (const t of tokens) {
@@ -272,7 +286,7 @@ export default {
         const intervalMs = (settings.scrapeIntervalMinutes ?? 60) * 60 * 1000;
         if (!lastScrape || (Date.now() - lastScrape) >= intervalMs) { shouldRun = true; break; }
       }
-      return json({ shouldRun });
+      return json({ shouldRun, enabled: true });
     }
 
     // ============== USER-FACING (cookie required) ==============
@@ -298,7 +312,7 @@ export default {
       const priceOrQtyChanged = !!existing && (existing.maxPrice !== body.maxPrice || existing.ticketsWanted !== body.ticketsWanted);
       await addWatch(env, token, body);
       if (isNew || priceOrQtyChanged) ctx.waitUntil(pollApiSources(env, token, true));
-      if ((isNew || priceOrQtyChanged) && env.GITHUB_PAT) {
+      if ((isNew || priceOrQtyChanged) && env.GITHUB_PAT && (await getMacScraperEnabled(env))) {
         // Not awaited — but must be handed to waitUntil, or Cloudflare can
         // cancel it the instant the response below is sent, before GitHub
         // ever receives the dispatch.
@@ -326,6 +340,19 @@ export default {
     const del = path.match(/^\/api\/watches\/([a-z0-9-]+)$/);
     if (del && request.method === "DELETE") { await removeWatch(env, token, del[1]); return json({ ok: true }); }
 
+    if (path === "/api/mac-scraper" && request.method === "POST") {
+      if (!env.OWNER_TOKEN || token !== env.OWNER_TOKEN) return json({ error: "Owner only" }, 403);
+      const body = await request.json() as any;
+      await setMacScraperEnabled(env, !!body.enabled);
+      return json({ ok: true, enabled: !!body.enabled });
+    }
+
+    // The dashboard polls this after kicking off a Mac scrape to know when
+    // fresh results have landed, instead of waiting a fixed countdown.
+    if (path === "/api/scrape-status" && request.method === "GET") {
+      return json({ lastScrape: await getLastScrapeTime(env, token) });
+    }
+
     if (path === "/api/settings" && request.method === "GET") return json(await getSettings(env, token));
     if (path === "/api/settings" && request.method === "POST") {
       const body = await request.json() as any;
@@ -348,8 +375,14 @@ export default {
     }
 
     if (path === "/api/scrape" && request.method === "POST") {
-      ctx.waitUntil(pollApiSources(env, token, true));
-      if (!env.GITHUB_PAT) return json({ error: "GitHub PAT not configured" }, 500);
+      // API sources answer in a few seconds, so await them and hand the
+      // results straight back; only the Mac scraper runs in the background.
+      const lastScrape = await getLastScrapeTime(env, token);
+      const api = await pollApiSources(env, token, true);
+      // Mac scraper switched off: don't queue a job for a runner that's
+      // deliberately offline.
+      if (!(await getMacScraperEnabled(env))) return json({ ok: true, api, mac: "off" });
+      if (!env.GITHUB_PAT) return json({ ok: true, api, mac: "error" });
       const res = await fetch(
         "https://api.github.com/repos/neetiv/Event-Ticket-Tracker/actions/workflows/scrape-prices.yml/dispatches",
         {
@@ -362,7 +395,7 @@ export default {
           body: JSON.stringify({ ref: "main" }),
         }
       );
-      return json({ ok: res.status === 204, status: res.status });
+      return json({ ok: true, api, mac: res.status === 204 ? "running" : "error", lastScrape });
     }
 
     return new Response("Not found", { status: 404 });

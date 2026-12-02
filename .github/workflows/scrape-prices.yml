@@ -23,16 +23,21 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
+      enabled: ${{ steps.check.outputs.enabled }}
     steps:
       - name: Check if scrape is due
         id: check
         run: |
-          RESULT=$(curl -sf "${{ secrets.WORKER_URL }}/api/should-scrape" || echo '{"shouldRun":true}')
+          RESULT=$(curl -sf "${{ secrets.WORKER_URL }}/api/should-scrape" || echo '{"shouldRun":true,"enabled":true}')
           echo "should_run=$(echo $RESULT | jq -r '.shouldRun')" >> $GITHUB_OUTPUT
+          # enabled = the owner's Mac-scraper switch in the dashboard. When off,
+          # skip even manual runs: the Mac is allowed to sleep, and a queued
+          # job would just sit for up to 24h.
+          echo "enabled=$(echo $RESULT | jq -r 'if .enabled == false then "false" else "true" end')" >> $GITHUB_OUTPUT
 
   scrape:
     needs: check
-    if: github.event_name == 'workflow_dispatch' || needs.check.outputs.should_run == 'true'
+    if: needs.check.outputs.enabled == 'true' && (github.event_name == 'workflow_dispatch' || needs.check.outputs.should_run == 'true')
     # Runs on a self-hosted runner (owner's Mac): ticketdata.com's Cloudflare
     # check challenges GitHub's datacenter IPs but not a residential one.
     # The Mac must be awake with the runner service running for jobs to pick up.
@@ -45,6 +50,13 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Self-hosted: keep node_modules between runs instead of wiping
+          # untracked files, so installs are near-instant.
+          clean: false
+
+      - name: Clear old debug screenshots
+        run: rm -f scraper/debug-*.png
 
       - uses: actions/setup-node@v4
         with:
@@ -54,7 +66,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: scraper
-        run: npm ci
+        run: npm install --prefer-offline --no-audit --no-fund
 
       - name: Install Playwright browsers
         working-directory: scraper

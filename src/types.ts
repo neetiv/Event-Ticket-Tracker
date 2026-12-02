@@ -61,7 +61,8 @@ export interface Env {
   RESEND_API_KEY?: string;
   SCRAPER_SECRET?: string;
   SEATGEEK_CLIENT_ID?: string;
-  STUBHUB_CLIENT_ID?: string;
+  STUBHUB_CLIENT_ID?: string;     // shelved source, see src/sources/stubhub.ts
   STUBHUB_CLIENT_SECRET?: string;
+  OWNER_TOKEN?: string; // account number allowed to toggle the Mac scraper
   DRY_RUN: string;
 }

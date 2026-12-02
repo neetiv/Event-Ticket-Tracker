@@ -1,5 +1,8 @@
 import { Env, WatchedEvent } from "../types";
 
+// NOT CURRENTLY USED — shelved because it was unreliable; SeatGeek only for now.
+// Re-enable by wiring fetchStubHubPrice back into pollApiSources in worker.ts.
+//
 // StubHub Catalog API (developer.stubhub.com). App-only OAuth2
 // (client_credentials, scope read:events); each catalog event carries a
 // min_ticket_price, which we track as StubHub's get-in price.

@@ -24,7 +24,7 @@ Loaded via Google Fonts ([src/dashboard.ts:51](src/dashboard.ts#L51)).
 | `#7a4d9e` | Resale Get-In chart line; hero title gradient start | chart `colors['get-in']`, `.hero h1 .grad` gradient |
 | `#5a9e8c` | SeatGeek chart line | chart `colors['seatgeek']` |
 | `#a090b8` | Past/expired event title (deemphasized) | past-event accordion title |
-| `#c47a9e` | Hero title gradient end; StubHub chart line | `.hero h1 .grad`, chart `colors['stubhub']` |
+| `#c47a9e` | Hero title gradient end | `.hero h1 .grad` |
 
 ## Pink family (accent)
 

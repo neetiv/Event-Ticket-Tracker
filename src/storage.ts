@@ -214,6 +214,17 @@ export async function setLastScrapeTime(env: Env, token: string): Promise<void> 
   await env.PRICE_DATA.put(`u:${token}:meta:lastScrape`, String(Date.now()), { expirationTtl: TTL_SECONDS });
 }
 
+// Global on/off switch for the self-hosted (owner's Mac) ticketdata scraper.
+// Default OFF — the owner opts in from the dashboard. When off, the Worker stops dispatching scrape jobs and the
+// Mac's keep-awake helper lets the machine sleep normally.
+export async function getMacScraperEnabled(env: Env): Promise<boolean> {
+  return (await env.PRICE_DATA.get("global:macScraperEnabled")) === "true";
+}
+
+export async function setMacScraperEnabled(env: Env, enabled: boolean): Promise<void> {
+  await env.PRICE_DATA.put("global:macScraperEnabled", enabled ? "true" : "false");
+}
+
 // API-based sources (SeatGeek) poll from the Worker itself, on their own
 // clock, independent of the Playwright scraper's lastScrape.
 export async function getLastApiPollTime(env: Env, token: string): Promise<number | null> {

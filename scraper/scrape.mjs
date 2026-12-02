@@ -35,7 +35,10 @@ async function scrapeFromPerformerPage(page, watch) {
     console.log(`  Trying: ${url}`);
     try {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
-      await page.waitForTimeout(4000);
+      // Move on as soon as event rows render (usually ~1s) instead of a
+      // fixed 4s sleep; give up after 8s (challenge page / no events).
+      await page.waitForSelector('a[href*="/events/"]', { timeout: 8000 }).catch(() => {});
+      await page.waitForTimeout(500); // let prices fill in
 
       // Extract all event rows with href, date text, and price
       const rows = await page.evaluate(() => {

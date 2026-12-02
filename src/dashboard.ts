@@ -1,8 +1,8 @@
 import { Env, PriceSnapshot, Account } from "./types";
-import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked } from "./storage";
+import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked, getMacScraperEnabled } from "./storage";
 
-const SOURCES = ["get-in", "seatgeek", "stubhub"];
-const SOURCE_LABELS: Record<string, string> = { "get-in": "Resale Get-In", seatgeek: "SeatGeek", stubhub: "StubHub" };
+const SOURCES = ["get-in", "seatgeek"];
+const SOURCE_LABELS: Record<string, string> = { "get-in": "Resale Get-In", seatgeek: "SeatGeek" };
 
 export async function renderDashboard(env: Env, token: string, account: Account): Promise<Response> {
   const watches = await getWatches(env, token);
@@ -26,7 +26,8 @@ export async function renderDashboard(env: Env, token: string, account: Account)
     })
   );
 
-  return new Response(buildHtml(watchData, settings, account), {
+  const mac = { enabled: await getMacScraperEnabled(env), isOwner: !!env.OWNER_TOKEN && env.OWNER_TOKEN === token };
+  return new Response(buildHtml(watchData, settings, account, mac), {
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
 }
@@ -157,7 +158,7 @@ export function renderRecovery(): string {
 </html>`;
 }
 
-function buildHtml(watchData: any[], settings: any, account: Account): string {
+function buildHtml(watchData: any[], settings: any, account: Account, mac: { enabled: boolean; isOwner: boolean }): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -261,6 +262,7 @@ function buildHtml(watchData: any[], settings: any, account: Account): string {
 const WATCHES = ${JSON.stringify(watchData)};
 const SETTINGS = ${JSON.stringify(settings)};
 const ACCOUNT = ${JSON.stringify(account)};
+const MAC = ${JSON.stringify(mac)};
 const SOURCE_LABELS = ${JSON.stringify(SOURCE_LABELS)};
 // Restored from sessionStorage so actions that reload the page (removing
 // or saving a tracked event, settings changes) keep you on the same tab
@@ -424,7 +426,7 @@ function trackEvent(event) {
     cancelBtn.disabled = true;
     confirmBtn.textContent = 'Tracking — scraping...';
     await fetch('/api/watches', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(watch)});
-    startRescrapeCountdown(document.getElementById('trackStatus'));
+    waitForScrape(document.getElementById('trackStatus'), {macRunning: MAC.enabled});
   });
 }
 
@@ -436,6 +438,7 @@ function renderTrackedView(container) {
   }
 
   let html = '<h2>&#127800; Your Tracked Events</h2>';
+  if (!MAC.enabled) html += '<div class="card-sub" style="margin-bottom:10px">&#127804; Resale Get-In (ticketdata.com) scraping is paused right now &mdash; SeatGeek prices still update.</div>';
   const si = SETTINGS.scrapeIntervalMinutes || 60;
   WATCHES.forEach((event, idx) => {
     const d = new Date(event.date);
@@ -491,7 +494,7 @@ function renderTrackedView(container) {
       '<div class="accordion-body" id="body-'+idx+'">'+
         '<div style="margin-bottom:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">'+
           (event.url?'<a href="'+event.url+'" target="_blank" class="btn btn-pink btn-sm">Buy Tickets</a>':'')+
-          '<button class="btn btn-primary btn-sm trigger-scrape">&#127804; Scrape Prices</button>'+
+          '<button class="btn btn-primary btn-sm trigger-scrape" data-slug="'+event.slug+'">&#127804; Scrape Prices</button>'+
           '<span class="scrape-status" style="font-size:.75rem;color:#8a7699"></span>'+
           '<span style="margin-left:auto;display:flex;align-items:center;gap:6px">'+
             '<label style="font-size:.72rem;color:#8a7699;text-transform:uppercase;letter-spacing:.04em">Scrape every</label>'+
@@ -555,7 +558,7 @@ function renderTrackedView(container) {
 
       btn.textContent = 'Saved — rescraping...';
       const status = container.querySelector('.save-status[data-idx="'+i+'"]');
-      startRescrapeCountdown(status);
+      waitForScrape(status, {macRunning: MAC.enabled});
     });
   });
 
@@ -566,16 +569,11 @@ function renderTrackedView(container) {
       btn.disabled = true;
       btn.textContent = 'Starting scraper...';
       try {
+        btn.textContent = 'Checking SeatGeek...';
         const res = await fetch('/api/scrape', {method:'POST'});
         const data = await res.json();
-        if (data.ok) {
-          btn.textContent = 'Scraper running...';
-          startRescrapeCountdown(status);
-        } else {
-          btn.textContent = '\\u{1F33C} Scrape Prices';
-          status.textContent = 'Failed — check GitHub PAT secret';
-          btn.disabled = false;
-        }
+        btn.textContent = 'Scraping...';
+        handleScrapeResponse(data, status, btn.dataset.slug);
       } catch(e) {
         btn.textContent = '\\u{1F33C} Scrape Prices';
         status.textContent = 'Error triggering scraper';
@@ -611,7 +609,7 @@ function renderAccordionChart(idx) {
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   const datasets = [];
-  const colors = {'get-in':'#7a4d9e','seatgeek':'#5a9e8c','stubhub':'#c47a9e'};
+  const colors = {'get-in':'#7a4d9e','seatgeek':'#5a9e8c'};
   for (const [source, data] of Object.entries(event.sources || {})) {
     if (!data.history || data.history.length === 0) continue;
     datasets.push({
@@ -713,7 +711,7 @@ function renderChart(event) {
   const ctx = document.getElementById('priceChart').getContext('2d');
   if (chart) chart.destroy();
   const datasets = [];
-  const colors = {'get-in':'#7a4d9e','seatgeek':'#5a9e8c','stubhub':'#c47a9e'};
+  const colors = {'get-in':'#7a4d9e','seatgeek':'#5a9e8c'};
   for (const [source, data] of Object.entries(event.sources)) {
     if (data.history.length === 0) continue;
     datasets.push({
@@ -809,6 +807,14 @@ function renderSettingsView(container) {
     '</div>'+
     '<h2>&#127800; Tracked Events</h2>'+
     '<div class="panel" id="watchList"></div>'+
+    (MAC.isOwner ?
+      '<h2>&#127800; Mac Scraper</h2>'+
+      '<div class="panel">'+
+        '<div class="form-group" style="margin-bottom:10px"><label>ticketdata.com scraper (runs on your Mac)</label>'+
+          '<select id="sMacScraper"><option value="true"'+(MAC.enabled?' selected':'')+'>On &mdash; keep my Mac awake and scrape</option><option value="false"'+(!MAC.enabled?' selected':'')+'>Off &mdash; let my Mac sleep</option></select>'+
+          '<div class="card-sub" style="margin-top:4px">This scraper reads <strong>ticketdata.com</strong>, which compares get-in prices across every major resale site, so it gives the most accurate &ldquo;cheapest ticket anywhere&rdquo; price. It needs a real computer to get past the site&rsquo;s bot check, so it runs on your Mac: <strong>while this is on, your Mac stays awake</strong> so it can scrape on schedule. Turn it off to let your Mac sleep &mdash; SeatGeek prices keep updating from the cloud either way. Applies to every account; your Mac picks up the change within a minute.</div></div>'+
+        '<span id="macStatus" style="font-size:.82rem;color:#8a7699"></span>'+
+      '</div>' : '')+
     '<h2>&#127800; Manual Actions</h2>'+
     '<div class="panel"><button class="btn btn-primary" id="manualCheck">&#127804; Scrape All Prices</button> <span id="checkStatus" style="font-size:.82rem;color:#8a7699"></span></div>'+
     '<h2>&#127800; Notification Log</h2>'+
@@ -865,6 +871,14 @@ function renderSettingsView(container) {
     location.reload();
   });
 
+  const macSel = document.getElementById('sMacScraper');
+  if (macSel) macSel.addEventListener('change', async () => {
+    const status = document.getElementById('macStatus');
+    status.textContent = 'Saving...';
+    const res = await fetch('/api/mac-scraper', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled: macSel.value === 'true'})});
+    status.textContent = res.ok ? 'Saved.' : 'Failed to save.';
+    if (res.ok) MAC.enabled = macSel.value === 'true';
+  });
   document.getElementById('copyLink').addEventListener('click', () => {
     const input = document.getElementById('acctLink');
     input.select();
@@ -882,16 +896,11 @@ function renderSettingsView(container) {
     btn.disabled = true;
     btn.textContent = 'Starting scraper...';
     try {
+      btn.textContent = 'Checking SeatGeek...';
       const res = await fetch('/api/scrape',{method:'POST'});
       const data = await res.json();
-      if (data.ok) {
-        btn.textContent = 'Scraper running...';
-        startRescrapeCountdown(status);
-      } else {
-        btn.textContent = '\\u{1F33C} Scrape All Prices';
-        status.textContent = 'Failed — is GitHub PAT configured?';
-        btn.disabled = false;
-      }
+      btn.textContent = 'Scraping...';
+      handleScrapeResponse(data, status, null);
     } catch(e) {
       btn.textContent = '\\u{1F33C} Scrape All Prices';
       status.textContent = 'Error';
@@ -927,14 +936,54 @@ function renderSettingsView(container) {
 }
 
 // =============== UTILS ===============
-function startRescrapeCountdown(statusEl) {
-  let sec = 120;
-  statusEl.textContent = 'Refreshing in '+sec+'s';
-  const timer = setInterval(() => {
-    sec--;
-    statusEl.textContent = 'Refreshing in '+sec+'s';
-    if (sec <= 0) { clearInterval(timer); location.reload(); }
-  }, 1000);
+// After Scrape Prices: SeatGeek results come back in the response
+// itself, so show them immediately. If the Mac scraper was kicked off too,
+// watch for its results to land instead of waiting out a fixed countdown.
+function handleScrapeResponse(data, statusEl, slug) {
+  const api = (data.api || []).filter(r => !slug || r.slug === slug);
+  let summary = '';
+  if (slug) {
+    summary = api.map(r => (SOURCE_LABELS[r.source]||r.source)+': '+(r.price!=null?'$'+r.price:'no listings')).join(' · ');
+  } else if (api.length) {
+    summary = 'SeatGeek: '+api.filter(r => r.price!=null).length+'/'+api.length+' prices found';
+  }
+  if (data.mac === 'running') {
+    waitForScrape(statusEl, {macRunning:true, baseline:data.lastScrape, prefix:summary});
+  } else {
+    const note = data.mac === 'error' ? 'Resale Get-In: could not start Mac scraper' : data.mac === 'off' ? 'Resale Get-In: Mac scraper off' : '';
+    waitForScrape(statusEl, {macRunning:false, prefix:[summary, note].filter(Boolean).join(' · '), delay:2500});
+  }
+}
+
+// Reloads once fresh results are in. Without the Mac scraper that's right
+// away (API sources finish in seconds). With it, polls the account's
+// lastScrape timestamp; results arrive one event at a time, so reload once
+// they've stopped arriving for a few seconds.
+async function waitForScrape(statusEl, opts) {
+  opts = opts || {};
+  const prefix = opts.prefix ? opts.prefix+' · ' : '';
+  if (!opts.macRunning) {
+    statusEl.textContent = prefix+'Updating...';
+    setTimeout(() => location.reload(), opts.delay || 4000);
+    return;
+  }
+  let lastSeen = opts.baseline;
+  if (lastSeen === undefined) {
+    try { lastSeen = (await (await fetch('/api/scrape-status')).json()).lastScrape; } catch(e) { lastSeen = null; }
+  }
+  const start = Date.now();
+  let changedAt = 0;
+  const tick = async () => {
+    statusEl.textContent = prefix+'Resale Get-In scraping on Mac… '+Math.round((Date.now()-start)/1000)+'s';
+    try {
+      const d = await (await fetch('/api/scrape-status')).json();
+      if (d.lastScrape && d.lastScrape !== lastSeen) { lastSeen = d.lastScrape; changedAt = Date.now(); }
+    } catch(e) {}
+    if (changedAt && Date.now() - changedAt > 8000) { location.reload(); return; }
+    if (Date.now() - start > 4*60*1000) { statusEl.textContent = prefix+'Mac scrape still running — the page will update on its own.'; return; }
+    setTimeout(tick, 3000);
+  };
+  tick();
 }
 
 function showModal(title, content, isHtml) {
