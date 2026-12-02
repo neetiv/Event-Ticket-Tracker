@@ -32,3 +32,9 @@ jobs:
       - run: npx wrangler deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      # Names only (never values) — quick check that runtime secrets such as
+      # SEATGEEK_CLIENT_ID and OWNER_TOKEN are actually set on the Worker.
+      - name: List Worker secret names
+        run: npx wrangler secret list --format pretty || npx wrangler secret list
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

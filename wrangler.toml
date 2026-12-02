@@ -1,6 +1,9 @@
 name = "event-ticket-tracker"
 main = "src/worker.ts"
 compatibility_date = "2025-06-19"
+# Keep variables added in the Cloudflare dashboard across deploys (otherwise
+# every auto-deploy from GitHub wipes any not listed under [vars] below).
+keep_vars = true
 
 [triggers]
 crons = ["*/15 * * * *"]
