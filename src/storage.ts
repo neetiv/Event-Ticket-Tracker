@@ -219,6 +219,20 @@ export async function getSourceStatus(env: Env, token: string, slug: string, sou
   return val ? JSON.parse(val) : null;
 }
 
+// Set when the user clicks Scrape Prices or tracks/edits an event; the
+// scraper picks these accounts up on its next poll and clears the flag.
+export async function setScrapeRequested(env: Env, token: string): Promise<void> {
+  await env.PRICE_DATA.put(`u:${token}:meta:scrapeRequested`, String(Date.now()), { expirationTtl: 60 * 60 });
+}
+
+export async function getScrapeRequested(env: Env, token: string): Promise<boolean> {
+  return (await env.PRICE_DATA.get(`u:${token}:meta:scrapeRequested`)) !== null;
+}
+
+export async function clearScrapeRequested(env: Env, token: string): Promise<void> {
+  await env.PRICE_DATA.delete(`u:${token}:meta:scrapeRequested`);
+}
+
 export async function getLastScrapeTime(env: Env, token: string): Promise<number | null> {
   const val = await env.PRICE_DATA.get(`u:${token}:meta:lastScrape`);
   return val ? parseInt(val) : null;

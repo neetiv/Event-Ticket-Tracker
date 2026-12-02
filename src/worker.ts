@@ -3,9 +3,11 @@ import { fetchSeatGeekPrice, searchSeatGeekEvents } from "./sources/seatgeek";
 import {
   savePrice, getWatches, addWatch, removeWatch, getSettings, saveSettings,
   getLastApiPollTime, setLastApiPollTime, setSourceStatus, getNtfyLog,
+  getLastScrapeTime, setLastScrapeTime, getScrapeBlocked, setScrapeBlocked,
+  setScrapeRequested, getScrapeRequested, clearScrapeRequested,
   createAccount, getAccountByToken, getAccountByEmail, getAllAccountTokens,
 } from "./storage";
-import { checkAndAlert, notifyNewEvents, sendRecoveryEmail } from "./alerts";
+import { checkAndAlert, notifyNewEvents, notifyScrapeIssue, sendRecoveryEmail } from "./alerts";
 import { renderDashboard, renderLanding, renderRecovery, handleApiPrices, loadWatchSources } from "./dashboard";
 import BG_BASE64 from "./bg";
 
@@ -51,6 +53,12 @@ async function checkRateLimit(env: Env, request: Request, bucket: string, limit:
 
 // Requires the caller to have a valid session cookie for a real account.
 // Used by every browser-facing /api/* route.
+// The ticketdata scraper authenticates with a shared secret, not a cookie.
+function requireScraperAuth(request: Request, env: Env): boolean {
+  if (!env.SCRAPER_SECRET) return false;
+  return (request.headers.get("Authorization") || "") === `Bearer ${env.SCRAPER_SECRET}`;
+}
+
 async function requireAccount(request: Request, env: Env): Promise<string | null> {
   const token = getCookieToken(request);
   if (!token) return null;
@@ -220,6 +228,65 @@ export default {
       return withCookie(resp, token);
     }
 
+    // ============== SCRAPER-FACING (shared secret, not cookie) ==============
+
+    // Every account's watches, each flagged with whether it's due by the
+    // account's interval or was just requested (Scrape Prices / new watch).
+    if (path === "/api/scraper/watches" && request.method === "GET") {
+      if (!requireScraperAuth(request, env)) return json({ error: "Unauthorized" }, 401);
+      const all: (WatchedEvent & { token: string; dueForScrape: boolean; requested: boolean })[] = [];
+      for (const t of await getAllAccountTokens(env)) {
+        const [watches, settings, lastScrape, requested] = await Promise.all([
+          getWatches(env, t), getSettings(env, t), getLastScrapeTime(env, t), getScrapeRequested(env, t),
+        ]);
+        if (!settings.scraperEnabled) continue; // account has the scraper switched off
+        const intervalMs = (settings.scrapeIntervalMinutes ?? 60) * 60 * 1000;
+        const dueForScrape = !lastScrape || Date.now() - lastScrape >= intervalMs;
+        for (const w of watches) all.push({ ...w, token: t, dueForScrape, requested });
+      }
+      return json({ watches: all });
+    }
+
+    // Scraped prices (and failures) for one account.
+    if (path === "/api/ingest" && request.method === "POST") {
+      if (!requireScraperAuth(request, env)) return json({ error: "Unauthorized" }, 401);
+      const body = await request.json() as any;
+      const token = body.token as string;
+      if (!token || !(await getAccountByToken(env, token))) return json({ error: "Unknown account token" }, 400);
+      const watches = await getWatches(env, token);
+      const settings = await getSettings(env, token);
+      let saved = 0;
+      for (const snap of body.prices || []) {
+        await savePrice(env, token, snap);
+        await setSourceStatus(env, token, snap.matchSlug, snap.source, { time: new Date().toISOString(), ok: true });
+        const w = watches.find((e) => e.slug === snap.matchSlug);
+        if (w) {
+          await checkAndAlert(env, token, w, snap, !!body.manual);
+          if (await getScrapeBlocked(env, token, w.slug)) {
+            await setScrapeBlocked(env, token, w.slug, false);
+            await notifyScrapeIssue(env, token, settings, w, true);
+          }
+        }
+        saved++;
+      }
+      for (const fail of body.failures || []) {
+        await setSourceStatus(env, token, fail.matchSlug, "get-in", {
+          time: new Date().toISOString(), ok: false,
+          note: fail.reason === "no-price" ? "No matching show with a price on ticketdata.com" : "Blocked or errored while scraping",
+        });
+      }
+      await setLastScrapeTime(env, token);
+      return json({ ok: true, saved });
+    }
+
+    // Scraper finished an account's requested scrape.
+    if (path === "/api/scraper/ack" && request.method === "POST") {
+      if (!requireScraperAuth(request, env)) return json({ error: "Unauthorized" }, 401);
+      const body = await request.json() as any;
+      for (const t of body.tokens || []) await clearScrapeRequested(env, String(t));
+      return json({ ok: true });
+    }
+
     // ============== USER-FACING (cookie required) ==============
 
     const token = await requireAccount(request, env);
@@ -246,7 +313,10 @@ export default {
       const isNew = !existing;
       const priceOrQtyChanged = !!existing && (existing.maxPrice !== body.maxPrice || existing.ticketsWanted !== body.ticketsWanted);
       await addWatch(env, token, body);
-      if (isNew || priceOrQtyChanged) ctx.waitUntil(pollApiSources(env, token, true));
+      if (isNew || priceOrQtyChanged) {
+        ctx.waitUntil(pollApiSources(env, token, true));
+        if (env.LOCAL_SCRAPER === "true" && (await getSettings(env, token)).scraperEnabled) await setScrapeRequested(env, token);
+      }
       return json({ ok: true });
     }
     const del = path.match(/^\/api\/watches\/([a-z0-9-]+)$/);
@@ -286,7 +356,11 @@ export default {
       // API sources answer in a few seconds, so await them and hand the
       // results straight back to the dashboard.
       const api = await pollApiSources(env, token, true);
-      return json({ ok: true, api });
+      // Local scraper picks this up on its next poll (a few seconds), if
+      // this account has it switched on.
+      const scraperOn = env.LOCAL_SCRAPER === "true" && (await getSettings(env, token)).scraperEnabled === true;
+      if (scraperOn) await setScrapeRequested(env, token);
+      return json({ ok: true, api, scraper: scraperOn ? "requested" : "off" });
     }
 
     return new Response("Not found", { status: 404 });

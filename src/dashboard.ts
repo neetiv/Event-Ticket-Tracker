@@ -1,8 +1,8 @@
 import { Env, PriceSnapshot, Account, WatchedEvent } from "./types";
 import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked, getSourceStatus, SourceStatus } from "./storage";
 
-const SOURCES = ["seatgeek"];
-const SOURCE_LABELS: Record<string, string> = { seatgeek: "SeatGeek" };
+const SOURCES = ["get-in", "seatgeek"];
+const SOURCE_LABELS: Record<string, string> = { "get-in": "Resale Get-In", seatgeek: "SeatGeek" };
 
 export async function renderDashboard(env: Env, token: string, account: Account): Promise<Response> {
   const watches = await getWatches(env, token);
@@ -12,7 +12,10 @@ export async function renderDashboard(env: Env, token: string, account: Account)
     watches.map(async (event) => ({ ...event, ...(await loadWatchSources(env, token, event)) }))
   );
 
-  const cfg = { configured: { seatgeek: !!env.SEATGEEK_CLIENT_ID } };
+  const cfg = {
+    configured: { seatgeek: !!env.SEATGEEK_CLIENT_ID, "get-in": env.LOCAL_SCRAPER === "true" && settings.scraperEnabled === true },
+    scraperAvailable: env.LOCAL_SCRAPER === "true", // a scraper is running against this site
+  };
   return new Response(buildHtml(watchData, settings, account, cfg), {
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
@@ -161,7 +164,7 @@ export function renderRecovery(): string {
 </html>`;
 }
 
-function buildHtml(watchData: any[], settings: any, account: Account, cfg: { configured: Record<string, boolean> }): string {
+function buildHtml(watchData: any[], settings: any, account: Account, cfg: { configured: Record<string, boolean>; scraperAvailable: boolean }): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -525,8 +528,10 @@ function renderTrackedView(container) {
         }
         // A newer failed check than the price shown: say so, keep the old price.
         if (st && !st.ok && (!data.lastCheck || new Date(st.time) > new Date(data.lastCheck))) sub = (sub?sub+'<br>':'')+'<span style="color:#c45c6e">Latest check: '+esc(st.note||'failed')+'</span>';
+      } else if (source === 'get-in' && CFG.scraperAvailable && !SETTINGS.scraperEnabled) {
+        val = 'Off'; sub = 'Turn on the Resale Get-In scraper in Alerts &amp; Settings';
       } else if (CFG.configured && CFG.configured[source] === false) {
-        val = 'Not set up'; sub = 'API key not configured';
+        val = 'Not set up'; sub = source === 'get-in' ? 'Scraper isn&rsquo;t running (start it with npm run demo)' : 'API key not configured';
       } else if (st && !st.ok) {
         val = 'No price'; sub = '<span style="color:#c45c6e">'+esc(st.note||'Check failed')+'</span>';
         // Matched the show but no price shared: send them to the live page.
@@ -853,6 +858,14 @@ function renderSettingsView(container) {
         '<div class="card-sub" style="margin-top:4px">How often SeatGeek prices are checked for your events. Increase frequency as the event date gets closer.</div></div>'+
       '<button class="btn btn-primary" id="saveSettings">Save Settings</button>'+
     '</div>'+
+    (CFG.scraperAvailable ?
+      '<h2>&#127800; Resale Get-In Scraper</h2>'+
+      '<div class="panel">'+
+        '<div class="form-group" style="margin-bottom:10px"><label>ticketdata.com scraper</label>'+
+          '<select id="sScraper"><option value="false"'+(!SETTINGS.scraperEnabled?' selected':'')+'>Off</option><option value="true"'+(SETTINGS.scraperEnabled?' selected':'')+'>On &mdash; scrape my events</option></select>'+
+          '<div class="card-sub" style="margin-top:4px">Reads <strong>ticketdata.com</strong>, which compares get-in prices across every major resale site, for the most accurate &ldquo;cheapest ticket anywhere&rdquo; price. It runs a real browser on the computer running the scraper, so that computer is busy (and needs to stay awake) while it scrapes. SeatGeek prices update either way.</div></div>'+
+        '<span id="scraperStatus" style="font-size:.82rem;color:#8a7699"></span>'+
+      '</div>' : '')+
     '<h2>&#127800; New Event Alerts</h2>'+
     '<div class="panel">'+
       '<div class="card-sub" style="margin-bottom:10px">Get notified when new events are announced in your city.</div>'+
@@ -927,6 +940,19 @@ function renderSettingsView(container) {
     location.reload();
   });
 
+  const scraperSel = document.getElementById('sScraper');
+  if (scraperSel) scraperSel.addEventListener('change', async () => {
+    const status = document.getElementById('scraperStatus');
+    const on = scraperSel.value === 'true';
+    status.textContent = 'Saving...';
+    const s = Object.assign({}, SETTINGS, {scraperEnabled: on});
+    const res = await fetch('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(s)});
+    if (res.ok) {
+      SETTINGS.scraperEnabled = on;
+      CFG.configured['get-in'] = on;
+      status.textContent = on ? 'On. Click Scrape Prices on an event to scrape it now.' : 'Off.';
+    } else status.textContent = 'Failed to save.';
+  });
   document.getElementById('copyLink').addEventListener('click', () => {
     const input = document.getElementById('acctLink');
     input.select();
@@ -934,7 +960,7 @@ function renderSettingsView(container) {
   });
   document.getElementById('saveSettings').addEventListener('click', async () => {
     const method = document.getElementById('sMethod').value;
-    const s = {alertMethod:method, ntfyTopic:ACCOUNT.ntfyTopic, cityWatches, scrapeIntervalMinutes:parseInt(document.getElementById('sScrapeInterval').value), alertCooldownMinutes:parseInt(document.getElementById('sAlertCooldown').value)};
+    const s = {alertMethod:method, ntfyTopic:ACCOUNT.ntfyTopic, cityWatches, scraperEnabled: !!SETTINGS.scraperEnabled, scrapeIntervalMinutes:parseInt(document.getElementById('sScrapeInterval').value), alertCooldownMinutes:parseInt(document.getElementById('sAlertCooldown').value)};
     await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(s)});
     alert('Settings saved!');
   });
@@ -996,7 +1022,7 @@ function handleScrapeResponse(data, statusEl, slug, since) {
   } else if (api.length) {
     summary = 'SeatGeek: '+api.filter(r => r.price!=null).length+'/'+api.length+' prices found';
   }
-  statusEl.textContent = summary;
+  statusEl.textContent = [summary, data.scraper === 'requested' ? 'Resale Get-In: scraping ticketdata.com…' : ''].filter(Boolean).join(' · ');
   (slug ? [slug] : WATCHES.map(w => w.slug)).forEach(sl => watchUntilReported(sl, since));
 }
 
@@ -1044,7 +1070,8 @@ function isPending(w, source, since) {
 // Polls one watch until every source has reported since \`since\`, or a
 // minute passes.
 function watchUntilReported(slug, since) {
-  const deadline = Date.now() + 60*1000;
+  // The browser scraper is slower than the SeatGeek API; give it longer.
+  const deadline = Date.now() + (CFG.configured['get-in'] ? 3*60*1000 : 60*1000);
   const tick = async () => {
     await refreshSources(slug);
     const w = WATCHES.find(x => x.slug === slug);

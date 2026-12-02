@@ -37,6 +37,9 @@ export interface UserSettings {
   cityWatches?: CityWatch[];
   scrapeIntervalMinutes?: number;
   alertCooldownMinutes?: number;
+  // Per-account opt-in for the ticketdata.com scraper (Resale Get-In).
+  // Off by default: scraping runs a browser on the scraper's computer.
+  scraperEnabled?: boolean;
 }
 
 export interface NtfyLogEntry {
@@ -65,6 +68,9 @@ export interface Env {
   RESEND_API_KEY?: string;
   SCRAPER_SECRET?: string;
   SEATGEEK_CLIENT_ID?: string;
+  // "true" when a ticketdata.com scraper is running against this Worker
+  // (local demo: `npm run demo`). Turns on the Resale Get-In source.
+  LOCAL_SCRAPER?: string;
   STUBHUB_CLIENT_ID?: string;     // shelved source, see src/sources/stubhub.ts
   STUBHUB_CLIENT_SECRET?: string;
   DRY_RUN: string;

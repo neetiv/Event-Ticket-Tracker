@@ -1,0 +1,6 @@
+# Local-only settings for `npm run demo` (wrangler dev). Copy to .dev.vars,
+# which is gitignored. Never commit real keys here.
+SEATGEEK_CLIENT_ID=PASTE_YOUR_CLIENT_ID
+SCRAPER_SECRET=local-demo-secret
+LOCAL_SCRAPER=true
+DRY_RUN=true

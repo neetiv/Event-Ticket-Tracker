@@ -18,6 +18,12 @@ const AUTH_HEADERS = { Authorization: `Bearer ${SCRAPER_SECRET}` };
 // is the user actively engaging right now and should always notify.
 const IS_MANUAL = process.env.TRIGGER_EVENT !== "schedule";
 
+// LOOP=1: keep running and poll the Worker every few seconds for accounts
+// that requested a scrape (Scrape Prices / new watch) or are due by their
+// interval. Used by `npm run demo` against the local Worker.
+const LOOP = process.env.LOOP === "1";
+const POLL_SECONDS = Number(process.env.POLL_SECONDS || 5);
+
 // "Ariana Grande - The Eternal Sunshine Tour" → "ariana-grande"
 function toPerformerSlug(name) {
   const base = name.split(/\s*[-–:]\s*/)[0].trim();
@@ -98,8 +104,8 @@ async function scrapeFromPerformerPage(page, watch) {
   return null;
 }
 
-async function postToWorker(token, price, failure) {
-  const body = { token, prices: price ? [price] : [], failures: failure ? [failure] : [], manual: IS_MANUAL };
+async function postToWorker(token, price, failure, manual) {
+  const body = { token, prices: price ? [price] : [], failures: failure ? [failure] : [], manual };
   try {
     const res = await fetch(`${WORKER_URL}/api/ingest`, {
       method: "POST",
@@ -172,6 +178,11 @@ async function main() {
     return true;
   });
 
+  await scrapeWatches(upcomingWatches, IS_MANUAL);
+}
+
+// Scrapes ticketdata.com for each watch and posts results to the Worker.
+async function scrapeWatches(upcomingWatches, manual) {
   const browser = await chromium.launch({ headless: true });
 
   let succeeded = 0;
@@ -228,11 +239,11 @@ async function main() {
         maxPrice: found.price,
         currency: "USD",
         url: found.url,
-      }, null);
+      }, null, manual);
     } else {
       failed++;
       if (lastErr) console.error(`  Giving up on ${watch.slug}: ${lastErr.message}`);
-      await postToWorker(watch.token, null, { matchSlug: watch.slug, reason: lastErr ? "error" : "no-price" });
+      await postToWorker(watch.token, null, { matchSlug: watch.slug, reason: lastErr ? "error" : "no-price" }, manual);
     }
 
     // A real gap before the next performer page, on top of the fresh
@@ -247,7 +258,41 @@ async function main() {
   console.log(`\nDone: ${succeeded} succeeded, ${failed} failed, out of ${upcomingWatches.length} event(s).`);
 }
 
-main().catch((err) => {
+async function loop() {
+  console.log(`Local scraper polling ${WORKER_URL} every ${POLL_SECONDS}s (Ctrl+C to stop)`);
+  for (;;) {
+    try {
+      const res = await fetch(`${WORKER_URL}/api/scraper/watches`, { headers: AUTH_HEADERS });
+      if (!res.ok) {
+        console.error(`Worker said ${res.status} (is SCRAPER_SECRET the same in .dev.vars?)`);
+      } else {
+        const { watches = [] } = await res.json();
+        const now = new Date();
+        const upcoming = watches.filter((w) => new Date(w.date) >= now);
+        const requested = upcoming.filter((w) => w.requested);
+        const due = upcoming.filter((w) => !w.requested && w.dueForScrape);
+        if (requested.length) {
+          console.log(`\n▶ Scrape requested for ${requested.length} event(s)`);
+          await scrapeWatches(requested, true);
+          const tokens = [...new Set(requested.map((w) => w.token))];
+          await fetch(`${WORKER_URL}/api/scraper/ack`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...AUTH_HEADERS },
+            body: JSON.stringify({ tokens }),
+          });
+        } else if (due.length) {
+          console.log(`\n▶ ${due.length} event(s) due by schedule`);
+          await scrapeWatches(due, false);
+        }
+      }
+    } catch (err) {
+      console.error(`Poll failed (is the local site running?): ${err.message}`);
+    }
+    await new Promise((r) => setTimeout(r, POLL_SECONDS * 1000));
+  }
+}
+
+(LOOP ? loop() : main()).catch((err) => {
   console.error("Fatal:", err);
   process.exit(1);
 });
