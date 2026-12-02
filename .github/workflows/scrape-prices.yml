@@ -1,0 +1,91 @@
+name: Scrape Ticket Prices
+
+on:
+  # Cron paused ~2026-08-12 — ticketdata.com is challenging every visit with
+  # a Cloudflare bot check, so scheduled runs were just burning through
+  # failures. Re-enable (uncomment the schedule block below) around
+  # 2026-08-19 to see if it's eased off. workflow_dispatch still works for
+  # manual spot-checks via the dashboard's "Scrape Prices" button in the
+  # meantime.
+  # schedule:
+  #   # Runs every 15 min. Actual scrape frequency is controlled from the dashboard
+  #   # under Alerts & Settings → Resale Scrape Interval.
+  #   - cron: "*/15 * * * *"
+  workflow_dispatch:         # Also triggered from the dashboard "Scrape Prices" button
+    inputs:
+      probe_performer:
+        description: "Connectivity check only: performer slug to load (e.g. ariana-grande). Leave blank for a normal scrape."
+        required: false
+        default: ""
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - name: Check if scrape is due
+        id: check
+        run: |
+          RESULT=$(curl -sf "${{ secrets.WORKER_URL }}/api/should-scrape" || echo '{"shouldRun":true,"enabled":true}')
+          echo "should_run=$(echo $RESULT | jq -r '.shouldRun')" >> $GITHUB_OUTPUT
+          # enabled = the owner's Mac-scraper switch in the dashboard. When off,
+          # skip even manual runs: the Mac is allowed to sleep, and a queued
+          # job would just sit for up to 24h.
+          echo "enabled=$(echo $RESULT | jq -r 'if .enabled == false then "false" else "true" end')" >> $GITHUB_OUTPUT
+
+  scrape:
+    needs: check
+    if: needs.check.outputs.enabled == 'true' && (github.event_name == 'workflow_dispatch' || needs.check.outputs.should_run == 'true')
+    # Runs on a self-hosted runner (owner's Mac): ticketdata.com's Cloudflare
+    # check challenges GitHub's datacenter IPs but not a residential one.
+    # The Mac must be awake with the runner service running for jobs to pick up.
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 30
+    # Only one scrape at a time on the Mac; if it was asleep, queued cron
+    # runs collapse to a single pending one instead of piling up.
+    concurrency:
+      group: scrape
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Self-hosted: keep node_modules between runs instead of wiping
+          # untracked files, so installs are near-instant.
+          clean: false
+
+      - name: Clear old debug screenshots
+        run: rm -f scraper/debug-*.png
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: scraper/package-lock.json
+
+      - name: Install dependencies
+        working-directory: scraper
+        run: npm install --prefer-offline --no-audit --no-fund
+
+      - name: Install Playwright browsers
+        working-directory: scraper
+        run: npx playwright install chromium   # no-op when already installed locally
+
+      - name: Run price scraper
+        working-directory: scraper
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          SCRAPER_SECRET: ${{ secrets.SCRAPER_SECRET }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          PROBE_PERFORMER: ${{ inputs.probe_performer }}
+        run: npm run scrape
+
+      - name: Upload debug screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshots
+          path: scraper/debug-*.png
+          if-no-files-found: ignore
+          retention-days: 1

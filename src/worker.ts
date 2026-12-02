@@ -3,10 +3,11 @@ import { searchEvents } from "./sources/ticketmaster";
 import { fetchSeatGeekPrice } from "./sources/seatgeek";
 import {
   savePrice, getWatches, addWatch, removeWatch, getSettings, saveSettings,
-  getLastApiPollTime, setLastApiPollTime, setSourceStatus, getNtfyLog,
+  getLastScrapeTime, setLastScrapeTime, getLastApiPollTime, setLastApiPollTime,
+  getMacScraperEnabled, setMacScraperEnabled, setSourceStatus, getScrapeBlocked, setScrapeBlocked, getNtfyLog,
   createAccount, getAccountByToken, getAccountByEmail, getAllAccountTokens,
 } from "./storage";
-import { checkAndAlert, notifyNewEvents, sendRecoveryEmail } from "./alerts";
+import { checkAndAlert, notifyNewEvents, notifyScrapeIssue, sendRecoveryEmail } from "./alerts";
 import { renderDashboard, renderLanding, renderRecovery, handleApiPrices, loadWatchSources } from "./dashboard";
 import BG_BASE64 from "./bg";
 
@@ -57,6 +58,14 @@ async function requireAccount(request: Request, env: Env): Promise<string | null
   if (!token) return null;
   const account = await getAccountByToken(env, token);
   return account ? token : null;
+}
+
+// Requires the shared scraper secret instead of a cookie. Used by the
+// GitHub Actions scraper, which has no browser session.
+function requireScraperAuth(request: Request, env: Env): boolean {
+  if (!env.SCRAPER_SECRET) return false;
+  const auth = request.headers.get("Authorization") || "";
+  return auth === `Bearer ${env.SCRAPER_SECRET}`;
 }
 
 async function checkNewEvents(env: Env, token: string): Promise<void> {
@@ -212,6 +221,83 @@ export default {
       return withCookie(resp, token);
     }
 
+    // ============== SCRAPER-FACING (shared secret, not cookie) ==============
+
+    if (path === "/api/scraper/watches" && request.method === "GET") {
+      if (!requireScraperAuth(request, env)) return json({ error: "Unauthorized" }, 401);
+      const tokens = await getAllAccountTokens(env);
+      const all: (WatchedEvent & { token: string; dueForScrape: boolean })[] = [];
+      for (const t of tokens) {
+        const [watches, settings, lastScrape] = await Promise.all([
+          getWatches(env, t),
+          getSettings(env, t),
+          getLastScrapeTime(env, t),
+        ]);
+        const intervalMs = (settings.scrapeIntervalMinutes ?? 60) * 60 * 1000;
+        const dueForScrape = !lastScrape || (Date.now() - lastScrape) >= intervalMs;
+        for (const w of watches) all.push({ ...w, token: t, dueForScrape });
+      }
+      return json({ watches: all });
+    }
+
+    if (path === "/api/ingest" && request.method === "POST") {
+      if (!requireScraperAuth(request, env)) return json({ error: "Unauthorized" }, 401);
+      const body = await request.json() as any;
+      const token = body.token as string;
+      if (!token) return json({ error: "token required" }, 400);
+      const account = await getAccountByToken(env, token);
+      if (!account) return json({ error: "Unknown account token" }, 400);
+
+      const watches = await getWatches(env, token);
+      const settings = await getSettings(env, token);
+      const bypassCooldown = !!body.manual;
+      let saved = 0;
+      for (const snap of body.prices || []) {
+        await savePrice(env, token, snap);
+        await setSourceStatus(env, token, snap.matchSlug, snap.source, { time: new Date().toISOString(), ok: true });
+        const w = watches.find((e) => e.slug === snap.matchSlug);
+        if (w) {
+          await checkAndAlert(env, token, w, snap, bypassCooldown);
+          if (await getScrapeBlocked(env, token, w.slug)) {
+            await setScrapeBlocked(env, token, w.slug, false);
+            await notifyScrapeIssue(env, token, settings, w, true);
+          }
+        }
+        saved++;
+      }
+      for (const fail of body.failures || []) {
+        await setSourceStatus(env, token, fail.matchSlug, "get-in", {
+          time: new Date().toISOString(), ok: false,
+          note: fail.reason === "no-price" ? "No matching show with a price" : "Blocked or errored",
+        });
+        const w = watches.find((e) => e.slug === fail.matchSlug);
+        if (w && !(await getScrapeBlocked(env, token, w.slug))) {
+          await setScrapeBlocked(env, token, w.slug, true);
+          await notifyScrapeIssue(env, token, settings, w, false);
+        }
+      }
+      await setLastScrapeTime(env, token);
+      return json({ ok: true, saved });
+    }
+
+    // Polled every minute by the keep-awake helper on the owner's Mac, and by
+    // the workflow's check job. Not sensitive, so no auth.
+    if (path === "/api/mac-scraper/status" && request.method === "GET") {
+      return json({ enabled: await getMacScraperEnabled(env) });
+    }
+
+    if (path === "/api/should-scrape" && request.method === "GET") {
+      if (!(await getMacScraperEnabled(env))) return json({ shouldRun: false, enabled: false });
+      const tokens = await getAllAccountTokens(env);
+      let shouldRun = false;
+      for (const t of tokens) {
+        const [settings, lastScrape] = await Promise.all([getSettings(env, t), getLastScrapeTime(env, t)]);
+        const intervalMs = (settings.scrapeIntervalMinutes ?? 60) * 60 * 1000;
+        if (!lastScrape || (Date.now() - lastScrape) >= intervalMs) { shouldRun = true; break; }
+      }
+      return json({ shouldRun, enabled: true });
+    }
+
     // ============== USER-FACING (cookie required) ==============
 
     const token = await requireAccount(request, env);
@@ -235,10 +321,46 @@ export default {
       const priceOrQtyChanged = !!existing && (existing.maxPrice !== body.maxPrice || existing.ticketsWanted !== body.ticketsWanted);
       await addWatch(env, token, body);
       if (isNew || priceOrQtyChanged) ctx.waitUntil(pollApiSources(env, token, true));
+      if ((isNew || priceOrQtyChanged) && env.GITHUB_PAT && (await getMacScraperEnabled(env))) {
+        // Not awaited — but must be handed to waitUntil, or Cloudflare can
+        // cancel it the instant the response below is sent, before GitHub
+        // ever receives the dispatch.
+        ctx.waitUntil(
+          fetch(
+            "https://api.github.com/repos/neetiv/Event-Ticket-Tracker/actions/workflows/scrape-prices.yml/dispatches",
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${env.GITHUB_PAT}`,
+                Accept: "application/vnd.github+json",
+                "User-Agent": "Event-Ticket-Tracker/1.0",
+              },
+              body: JSON.stringify({ ref: "main" }),
+            }
+          ).then((res) => {
+            if (!res.ok) console.error(`Scrape dispatch failed: ${res.status}`);
+          }).catch((err) => {
+            console.error(`Scrape dispatch error: ${err.message}`);
+          })
+        );
+      }
       return json({ ok: true });
     }
     const del = path.match(/^\/api\/watches\/([a-z0-9-]+)$/);
     if (del && request.method === "DELETE") { await removeWatch(env, token, del[1]); return json({ ok: true }); }
+
+    if (path === "/api/mac-scraper" && request.method === "POST") {
+      if (!env.OWNER_TOKEN || token !== env.OWNER_TOKEN) return json({ error: "Owner only" }, 403);
+      const body = await request.json() as any;
+      await setMacScraperEnabled(env, !!body.enabled);
+      return json({ ok: true, enabled: !!body.enabled });
+    }
+
+    // The dashboard polls this after kicking off a Mac scrape to know when
+    // fresh results have landed, instead of waiting a fixed countdown.
+    if (path === "/api/scrape-status" && request.method === "GET") {
+      return json({ lastScrape: await getLastScrapeTime(env, token) });
+    }
 
     if (path === "/api/settings" && request.method === "GET") return json(await getSettings(env, token));
     if (path === "/api/settings" && request.method === "POST") {
@@ -272,9 +394,26 @@ export default {
 
     if (path === "/api/scrape" && request.method === "POST") {
       // API sources answer in a few seconds, so await them and hand the
-      // results straight back to the dashboard.
+      // results straight back; only the Mac scraper runs in the background.
+      const lastScrape = await getLastScrapeTime(env, token);
       const api = await pollApiSources(env, token, true);
-      return json({ ok: true, api });
+      // Mac scraper switched off: don't queue a job for a runner that's
+      // deliberately offline.
+      if (!(await getMacScraperEnabled(env))) return json({ ok: true, api, mac: "off" });
+      if (!env.GITHUB_PAT) return json({ ok: true, api, mac: "error" });
+      const res = await fetch(
+        "https://api.github.com/repos/neetiv/Event-Ticket-Tracker/actions/workflows/scrape-prices.yml/dispatches",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${env.GITHUB_PAT}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "Event-Ticket-Tracker/1.0",
+          },
+          body: JSON.stringify({ ref: "main" }),
+        }
+      );
+      return json({ ok: true, api, mac: res.status === 204 ? "running" : "error", lastScrape });
     }
 
     return new Response("Not found", { status: 404 });
