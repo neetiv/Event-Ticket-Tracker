@@ -4,11 +4,11 @@ import { fetchSeatGeekPrice } from "./sources/seatgeek";
 import {
   savePrice, getWatches, addWatch, removeWatch, getSettings, saveSettings,
   getLastScrapeTime, setLastScrapeTime, getLastApiPollTime, setLastApiPollTime,
-  getMacScraperEnabled, setMacScraperEnabled, getScrapeBlocked, setScrapeBlocked, getNtfyLog,
+  getMacScraperEnabled, setMacScraperEnabled, setSourceStatus, getScrapeBlocked, setScrapeBlocked, getNtfyLog,
   createAccount, getAccountByToken, getAccountByEmail, getAllAccountTokens,
 } from "./storage";
 import { checkAndAlert, notifyNewEvents, notifyScrapeIssue, sendRecoveryEmail } from "./alerts";
-import { renderDashboard, renderLanding, renderRecovery, handleApiPrices } from "./dashboard";
+import { renderDashboard, renderLanding, renderRecovery, handleApiPrices, loadWatchSources } from "./dashboard";
 import BG_BASE64 from "./bg";
 
 const COOKIE_NAME = "ett_token";
@@ -117,6 +117,9 @@ async function pollApiSources(env: Env, token: string, manual: boolean): Promise
     try {
       const found = await src.fetch(w);
       results.push({ slug: w.slug, source: src.name, price: found?.price ?? null });
+      await setSourceStatus(env, token, w.slug, src.name, found
+        ? { time: new Date().toISOString(), ok: true }
+        : { time: new Date().toISOString(), ok: false, note: "No matching show with listings" });
       if (!found) continue;
       const snap = {
         timestamp: Date.now(),
@@ -131,6 +134,7 @@ async function pollApiSources(env: Env, token: string, manual: boolean): Promise
       await checkAndAlert(env, token, w, snap, manual);
     } catch (err) {
       results.push({ slug: w.slug, source: src.name, price: null });
+      await setSourceStatus(env, token, w.slug, src.name, { time: new Date().toISOString(), ok: false, note: (err as Error).message.slice(0, 120) });
       console.error(`${src.name} poll failed for ${w.slug}: ${(err as Error).message}`);
     }
   }
@@ -250,6 +254,7 @@ export default {
       let saved = 0;
       for (const snap of body.prices || []) {
         await savePrice(env, token, snap);
+        await setSourceStatus(env, token, snap.matchSlug, snap.source, { time: new Date().toISOString(), ok: true });
         const w = watches.find((e) => e.slug === snap.matchSlug);
         if (w) {
           await checkAndAlert(env, token, w, snap, bypassCooldown);
@@ -261,6 +266,10 @@ export default {
         saved++;
       }
       for (const fail of body.failures || []) {
+        await setSourceStatus(env, token, fail.matchSlug, "get-in", {
+          time: new Date().toISOString(), ok: false,
+          note: fail.reason === "no-price" ? "No matching show with a price" : "Blocked or errored",
+        });
         const w = watches.find((e) => e.slug === fail.matchSlug);
         if (w && !(await getScrapeBlocked(env, token, w.slug))) {
           await setScrapeBlocked(env, token, w.slug, true);
@@ -364,6 +373,15 @@ export default {
       delete body.smsGatewayEmail;
       await saveSettings(env, token, body);
       return json({ ok: true });
+    }
+
+    // Fresh per-source data for one watch: the dashboard polls this in the
+    // background after tracking/scraping so cards and chart fill in place.
+    const sm = path.match(/^\/api\/sources\/([a-z0-9-]+)$/);
+    if (sm && request.method === "GET") {
+      const w = (await getWatches(env, token)).find((e) => e.slug === sm[1]);
+      if (!w) return json({ error: "Not tracked" }, 404);
+      return json(await loadWatchSources(env, token, w));
     }
 
     const pm = path.match(/^\/api\/prices\/([a-z0-9-]+)$/);

@@ -28,7 +28,7 @@ export async function fetchSeatGeekPrice(
   clientId: string
 ): Promise<{ price: number; url: string } | null> {
   const eventTime = new Date(watch.date).getTime();
-  if (isNaN(eventTime)) return null;
+  if (isNaN(eventTime)) throw new Error("event has no valid date");
   // ±36h window absorbs UTC-vs-local date mismatches in stored event dates.
   const windowMs = 36 * 60 * 60 * 1000;
   const fmt = (t: number) => new Date(t).toISOString().slice(0, 19);
@@ -45,8 +45,9 @@ export async function fetchSeatGeekPrice(
     headers: { "User-Agent": "Event-Ticket-Tracker/1.0" },
   });
   if (!res.ok) {
-    console.error(`SeatGeek error ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
-    return null;
+    const body = (await res.text().catch(() => "")).slice(0, 200);
+    console.error(`SeatGeek error ${res.status}: ${body}`);
+    throw new Error(`SeatGeek error ${res.status}${res.status === 401 || res.status === 403 ? " (check SEATGEEK_CLIENT_ID)" : ""}`);
   }
   const data = (await res.json()) as { events?: SeatGeekEvent[] };
   const events = data.events || [];

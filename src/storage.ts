@@ -205,6 +205,20 @@ export async function setScrapeBlocked(env: Env, token: string, slug: string, bl
   }
 }
 
+// Outcome of the most recent check of one source for one event, success or
+// not, so the dashboard can say "no matching show" / "error 403" instead of
+// an unexplained "No data yet".
+export interface SourceStatus { time: string; ok: boolean; note?: string }
+
+export async function setSourceStatus(env: Env, token: string, slug: string, source: string, status: SourceStatus): Promise<void> {
+  await env.PRICE_DATA.put(`u:${token}:meta:srcStatus:${slug}:${source}`, JSON.stringify(status), { expirationTtl: TTL_SECONDS });
+}
+
+export async function getSourceStatus(env: Env, token: string, slug: string, source: string): Promise<SourceStatus | null> {
+  const val = await env.PRICE_DATA.get(`u:${token}:meta:srcStatus:${slug}:${source}`);
+  return val ? JSON.parse(val) : null;
+}
+
 export async function getLastScrapeTime(env: Env, token: string): Promise<number | null> {
   const val = await env.PRICE_DATA.get(`u:${token}:meta:lastScrape`);
   return val ? parseInt(val) : null;

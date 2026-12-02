@@ -1,5 +1,5 @@
-import { Env, PriceSnapshot, Account } from "./types";
-import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked, getMacScraperEnabled } from "./storage";
+import { Env, PriceSnapshot, Account, WatchedEvent } from "./types";
+import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked, getMacScraperEnabled, getSourceStatus, SourceStatus } from "./storage";
 
 const SOURCES = ["get-in", "seatgeek"];
 const SOURCE_LABELS: Record<string, string> = { "get-in": "Resale Get-In", seatgeek: "SeatGeek" };
@@ -9,27 +9,30 @@ export async function renderDashboard(env: Env, token: string, account: Account)
   const settings = await getSettings(env, token);
 
   const watchData = await Promise.all(
-    watches.map(async (event) => {
-      const sources: Record<string, { latest: PriceSnapshot | null; lastCheck: string | null; history: PriceSnapshot[] }> = {};
-      await Promise.all(
-        SOURCES.map(async (source) => {
-          const [latest, lastCheck, history] = await Promise.all([
-            getLatestPrice(env, token, event.slug, source),
-            getLastCheck(env, token, event.slug, source),
-            getPriceHistory(env, token, event.slug, source),
-          ]);
-          sources[source] = { latest, lastCheck, history };
-        })
-      );
-      const scrapeBlocked = await getScrapeBlocked(env, token, event.slug);
-      return { ...event, sources, scrapeBlocked };
-    })
+    watches.map(async (event) => ({ ...event, ...(await loadWatchSources(env, token, event)) }))
   );
 
-  const mac = { enabled: await getMacScraperEnabled(env), isOwner: !!env.OWNER_TOKEN && env.OWNER_TOKEN === token };
+  const mac = { enabled: await getMacScraperEnabled(env), isOwner: !!env.OWNER_TOKEN && env.OWNER_TOKEN === token, configured: { seatgeek: !!env.SEATGEEK_CLIENT_ID } };
   return new Response(buildHtml(watchData, settings, account, mac), {
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
+}
+
+export async function loadWatchSources(env: Env, token: string, event: WatchedEvent) {
+  const sources: Record<string, { latest: PriceSnapshot | null; lastCheck: string | null; history: PriceSnapshot[]; status: SourceStatus | null }> = {};
+  await Promise.all(
+    SOURCES.map(async (source) => {
+      const [latest, lastCheck, history, status] = await Promise.all([
+        getLatestPrice(env, token, event.slug, source),
+        getLastCheck(env, token, event.slug, source),
+        getPriceHistory(env, token, event.slug, source),
+        getSourceStatus(env, token, event.slug, source),
+      ]);
+      sources[source] = { latest, lastCheck, history, status };
+    })
+  );
+  const scrapeBlocked = await getScrapeBlocked(env, token, event.slug);
+  return { sources, scrapeBlocked };
 }
 
 export async function handleApiPrices(env: Env, token: string, slug: string): Promise<Response> {
@@ -158,7 +161,7 @@ export function renderRecovery(): string {
 </html>`;
 }
 
-function buildHtml(watchData: any[], settings: any, account: Account, mac: { enabled: boolean; isOwner: boolean }): string {
+function buildHtml(watchData: any[], settings: any, account: Account, mac: { enabled: boolean; isOwner: boolean; configured: Record<string, boolean> }): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -422,9 +425,24 @@ function trackEvent(event) {
     const cancelBtn = document.getElementById('trackCancel');
     confirmBtn.disabled = true;
     cancelBtn.disabled = true;
-    confirmBtn.textContent = 'Tracking — scraping...';
-    await fetch('/api/watches', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(watch)});
-    waitForScrape(document.getElementById('trackStatus'), {macRunning: MAC.enabled});
+    confirmBtn.textContent = 'Tracking...';
+    const res = await fetch('/api/watches', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(watch)});
+    if (!res.ok) {
+      confirmBtn.disabled = false; cancelBtn.disabled = false;
+      confirmBtn.textContent = '\u{1F33C} Start Tracking';
+      document.getElementById('trackStatus').textContent = 'Could not track this event — try again.';
+      return;
+    }
+    // Saved. Prices are fetched in the background; drop straight into the
+    // Tracked tab and let the cards fill in as results arrive.
+    document.querySelector('.modal-bg')?.remove();
+    const blank = {}; Object.keys(SOURCE_LABELS).forEach(src => { blank[src] = {latest:null, lastCheck:null, history:[], status:null}; });
+    WATCHES.push(Object.assign({}, watch, {sources: blank, scrapeBlocked: false}));
+    activeView = '_tracked';
+    sessionStorage.setItem('activeView', activeView);
+    renderTabs();
+    showView(activeView);
+    watchUntilReported(slug, Date.now());
   });
 }
 
@@ -467,19 +485,31 @@ function renderTrackedView(container) {
     for (const [source, data] of Object.entries(event.sources || {})) {
       const label = SOURCE_LABELS[source] || source.charAt(0).toUpperCase() + source.slice(1);
       const latest = data.latest;
-      let cls='na', val='No data yet', sub='';
+      const st = data.status;
+      let cls='na', val='', sub='';
       if (latest && latest.minPrice !== null) {
         const p = latest.minPrice;
         cls = p <= event.maxPrice * 0.85 ? 'green' : p <= event.maxPrice ? 'amber' : p <= event.maxPrice * 1.15 ? 'auburn' : 'red';
         val = '$'+p;
         if (latest.maxPrice && latest.maxPrice !== latest.minPrice) sub = 'Range: $'+latest.minPrice+' – $'+latest.maxPrice;
+        // A newer failed check than the price shown: say so, keep the old price.
+        if (st && !st.ok && (!data.lastCheck || new Date(st.time) > new Date(data.lastCheck))) sub = (sub?sub+'<br>':'')+'<span style="color:#c45c6e">Latest check: '+esc(st.note||'failed')+'</span>';
+      } else if (source === 'get-in' && !MAC.enabled) {
+        val = 'Paused'; sub = 'Mac scraper is off';
+      } else if (source !== 'get-in' && MAC.configured && MAC.configured[source] === false) {
+        val = 'Not set up'; sub = 'API key not configured';
+      } else if (st && !st.ok) {
+        val = 'No price'; sub = '<span style="color:#c45c6e">'+esc(st.note||'Check failed')+'</span>';
+      } else {
+        val = 'Checking&hellip;'; sub = 'First prices on their way';
       }
-      const chk = data.lastCheck ? timeAgo(new Date(data.lastCheck)) : 'never';
+      const checkedAt = [data.lastCheck, st && st.time].filter(Boolean).map(t => new Date(t)).sort((a,b) => b-a)[0];
+      const chk = checkedAt ? 'Checked '+timeAgo(checkedAt) : 'Not checked yet';
       const buyUrl = latest?.url;
       const link = buyUrl ? ' &middot; <a href="'+buyUrl+'" target="_blank">Buy tickets</a>' : '';
       cardsHtml += '<div class="card"><div class="card-label">'+label+'</div><div class="card-value '+cls+'">'+val+'</div>'+
         (sub?'<div class="card-sub">'+sub+'</div>':'')+
-        '<div class="card-sub">Checked '+chk+link+'</div></div>';
+        '<div class="card-sub">'+chk+link+'</div></div>';
     }
 
     html += '<div class="accordion">'+
@@ -550,13 +580,12 @@ function renderTrackedView(container) {
       const willRescrape = updated.maxPrice !== original.maxPrice || updated.ticketsWanted !== original.ticketsWanted;
 
       btn.disabled = true;
+      const since = Date.now();
       await fetch('/api/watches', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(updated)});
-
-      if (!willRescrape) { location.reload(); return; }
-
-      btn.textContent = 'Saved — rescraping...';
-      const status = container.querySelector('.save-status[data-idx="'+i+'"]');
-      waitForScrape(status, {macRunning: MAC.enabled});
+      Object.assign(WATCHES[i], updated);
+      document.activeElement?.blur();
+      rerenderTracked();
+      if (willRescrape) watchUntilReported(original.slug, since);
     });
   });
 
@@ -568,10 +597,12 @@ function renderTrackedView(container) {
       btn.textContent = 'Starting scraper...';
       try {
         btn.textContent = 'Checking SeatGeek...';
+        const clickedAt = Date.now();
         const res = await fetch('/api/scrape', {method:'POST'});
         const data = await res.json();
-        btn.textContent = 'Scraping...';
-        handleScrapeResponse(data, status, btn.dataset.slug);
+        handleScrapeResponse(data, status, btn.dataset.slug, clickedAt);
+        btn.textContent = '\\u{1F33C} Scrape Prices';
+        btn.disabled = false;
       } catch(e) {
         btn.textContent = '\\u{1F33C} Scrape Prices';
         status.textContent = 'Error triggering scraper';
@@ -616,6 +647,10 @@ function renderAccordionChart(idx) {
       borderColor:colors[source]||'#9b72b0',backgroundColor:(colors[source]||'#9b72b0')+'20',
       borderWidth:2,pointRadius:1.5,tension:0.3,fill:true,
     });
+  }
+  if (datasets.length === 0) {
+    canvas.parentElement.innerHTML = '<div class="empty">No price history yet &mdash; the chart fills in as prices come in.</div>';
+    return;
   }
   if (event.alertsEnabled && datasets.length > 0) {
     // Unshifted so it draws first — the price line's own fill then renders
@@ -895,10 +930,12 @@ function renderSettingsView(container) {
     btn.textContent = 'Starting scraper...';
     try {
       btn.textContent = 'Checking SeatGeek...';
+      const clickedAt = Date.now();
       const res = await fetch('/api/scrape',{method:'POST'});
       const data = await res.json();
-      btn.textContent = 'Scraping...';
-      handleScrapeResponse(data, status, null);
+      handleScrapeResponse(data, status, null, clickedAt);
+      btn.textContent = '\\u{1F33C} Scrape All Prices';
+      btn.disabled = false;
     } catch(e) {
       btn.textContent = '\\u{1F33C} Scrape All Prices';
       status.textContent = 'Error';
@@ -937,7 +974,7 @@ function renderSettingsView(container) {
 // After Scrape Prices: SeatGeek results come back in the response
 // itself, so show them immediately. If the Mac scraper was kicked off too,
 // watch for its results to land instead of waiting out a fixed countdown.
-function handleScrapeResponse(data, statusEl, slug) {
+function handleScrapeResponse(data, statusEl, slug, since) {
   const api = (data.api || []).filter(r => !slug || r.slug === slug);
   let summary = '';
   if (slug) {
@@ -945,44 +982,69 @@ function handleScrapeResponse(data, statusEl, slug) {
   } else if (api.length) {
     summary = 'SeatGeek: '+api.filter(r => r.price!=null).length+'/'+api.length+' prices found';
   }
-  if (data.mac === 'running') {
-    waitForScrape(statusEl, {macRunning:true, baseline:data.lastScrape, prefix:summary});
-  } else {
-    const note = data.mac === 'error' ? 'Resale Get-In: could not start Mac scraper' : data.mac === 'off' ? 'Resale Get-In: Mac scraper off' : '';
-    waitForScrape(statusEl, {macRunning:false, prefix:[summary, note].filter(Boolean).join(' · '), delay:2500});
-  }
+  const note = data.mac === 'error' ? 'Resale Get-In: could not start Mac scraper' : data.mac === 'off' ? 'Resale Get-In: Mac scraper off' : data.mac === 'running' ? 'Resale Get-In: scraping on Mac…' : '';
+  statusEl.textContent = [summary, note].filter(Boolean).join(' · ');
+  (slug ? [slug] : WATCHES.map(w => w.slug)).forEach(sl => watchUntilReported(sl, since));
 }
 
-// Reloads once fresh results are in. Without the Mac scraper that's right
-// away (API sources finish in seconds). With it, polls the account's
-// lastScrape timestamp; results arrive one event at a time, so reload once
-// they've stopped arriving for a few seconds.
-async function waitForScrape(statusEl, opts) {
-  opts = opts || {};
-  const prefix = opts.prefix ? opts.prefix+' · ' : '';
-  if (!opts.macRunning) {
-    statusEl.textContent = prefix+'Updating...';
-    setTimeout(() => location.reload(), opts.delay || 4000);
-    return;
-  }
-  let lastSeen = opts.baseline;
-  if (lastSeen === undefined) {
-    try { lastSeen = (await (await fetch('/api/scrape-status')).json()).lastScrape; } catch(e) { lastSeen = null; }
-  }
-  const start = Date.now();
-  let changedAt = 0;
+// =============== BACKGROUND REFRESH ===============
+// Fetches fresh per-source data for one watch and re-renders the Tracked
+// view in place (keeping open cards and scroll position) — no page reload.
+let pendingRerender = false;
+async function refreshSources(slug) {
+  try {
+    const res = await fetch('/api/sources/'+slug);
+    if (!res.ok) return;
+    const d = await res.json();
+    const w = WATCHES.find(x => x.slug === slug);
+    if (!w) return;
+    const changed = JSON.stringify(w.sources) !== JSON.stringify(d.sources) || w.scrapeBlocked !== d.scrapeBlocked;
+    w.sources = d.sources;
+    w.scrapeBlocked = d.scrapeBlocked;
+    if (changed || pendingRerender) rerenderTracked();
+  } catch(e) {}
+}
+
+function rerenderTracked() {
+  if (activeView !== '_tracked') return;
+  const view = document.getElementById('view');
+  const ae = document.activeElement;
+  // Don't yank a field out from under someone typing; catch up next poll.
+  if (ae && view.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT')) { pendingRerender = true; return; }
+  pendingRerender = false;
+  const open = Array.from(view.querySelectorAll('.accordion-body.open')).map(b => b.id.replace('body-',''));
+  const y = window.scrollY;
+  renderTrackedView(view);
+  open.forEach(i => { const h = view.querySelector('.accordion-header[data-acc="'+i+'"]'); if (h) h.click(); });
+  window.scrollTo(0, y);
+}
+
+// A source is still pending if it should report (configured / Mac on) but
+// hasn't checked in since \`since\`.
+function isPending(w, source, since) {
+  if (source === 'get-in' && !MAC.enabled) return false;
+  if (source !== 'get-in' && MAC.configured && MAC.configured[source] === false) return false;
+  const d = (w.sources || {})[source];
+  const t = Math.max(d && d.lastCheck ? new Date(d.lastCheck).getTime() : 0, d && d.status ? new Date(d.status.time).getTime() : 0);
+  return t < since - 2000;
+}
+
+// Polls one watch until every source has reported since \`since\`, or time
+// runs out (longer when the Mac scraper is on — it's the slow one).
+function watchUntilReported(slug, since) {
+  const deadline = Date.now() + (MAC.enabled ? 4*60*1000 : 60*1000);
   const tick = async () => {
-    statusEl.textContent = prefix+'Resale Get-In scraping on Mac… '+Math.round((Date.now()-start)/1000)+'s';
-    try {
-      const d = await (await fetch('/api/scrape-status')).json();
-      if (d.lastScrape && d.lastScrape !== lastSeen) { lastSeen = d.lastScrape; changedAt = Date.now(); }
-    } catch(e) {}
-    if (changedAt && Date.now() - changedAt > 8000) { location.reload(); return; }
-    if (Date.now() - start > 4*60*1000) { statusEl.textContent = prefix+'Mac scrape still running — the page will update on its own.'; return; }
+    await refreshSources(slug);
+    const w = WATCHES.find(x => x.slug === slug);
+    if (!w) return;
+    if (!Object.keys(w.sources || {}).some(src => isPending(w, src, since))) return;
+    if (Date.now() > deadline) return;
     setTimeout(tick, 3000);
   };
-  tick();
+  setTimeout(tick, 1500);
 }
+
+function esc(str) { return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 function showModal(title, content, isHtml) {
   const existing = document.querySelector('.modal-bg');
@@ -1004,7 +1066,8 @@ function timeAgo(d) {
 }
 
 init();
-setTimeout(()=>location.reload(), 5*60*1000);
+// Keep prices current without reloading the page out from under the user.
+setInterval(() => WATCHES.forEach(w => refreshSources(w.slug)), 5*60*1000);
 </script>
 </body>
 </html>`;
