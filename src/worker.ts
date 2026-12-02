@@ -307,7 +307,10 @@ export default {
       try {
         return json({ results: await searchSeatGeekEvents(q, env.SEATGEEK_CLIENT_ID, city, category) });
       } catch (err) {
-        return json({ error: (err as Error).message, results: [] }, 502);
+        const msg = (err as Error).message;
+        // Not an HTTP error from SeatGeek: the request never got through.
+        const error = msg.startsWith("SeatGeek error") ? msg : `Couldn't reach SeatGeek (${msg}). Check your internet connection.`;
+        return json({ error, results: [] }, 502);
       }
     }
 

@@ -370,6 +370,11 @@ async function doSearch() {
     if (cat !== 'all') url += '&category='+encodeURIComponent(cat);
     const res = await fetch(url);
     const data = await res.json();
+    if (!res.ok || data.error) {
+      box.innerHTML = '<div class="empty"></div>';
+      box.firstChild.textContent = 'Search failed: ' + (data.error || ('HTTP ' + res.status));
+      return;
+    }
     if (!data.results?.length) { box.innerHTML = '<div class="empty">No events found. Try different search terms.</div>'; return; }
     lastSearch = {q, city, cat, results: data.results};
     try { sessionStorage.setItem('lastSearch', JSON.stringify(lastSearch)); } catch(e) {}
