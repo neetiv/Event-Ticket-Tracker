@@ -52,7 +52,9 @@ export async function checkAndAlert(
 
   const title = `${event.name} — $${snapshot.minPrice}!`;
   const body = [
-    `${snapshot.source} has tickets at $${snapshot.minPrice}`,
+    snapshot.priceType === "average" || snapshot.priceType === "median"
+      ? `${snapshot.source} ${snapshot.priceType} ticket price is $${snapshot.minPrice} (lowest not available; the cheapest is likely lower)`
+      : `${snapshot.source} has tickets at $${snapshot.minPrice}`,
     event.ticketsWanted > 1 ? `(looking for ${event.ticketsWanted} together)` : "",
     `Target: ≤$${event.maxPrice}`,
     "",
@@ -100,7 +102,7 @@ export async function notifyNewEvents(
     })
     .join("\n") + (events.length > 5 ? `\n...and ${events.length - 5} more` : "");
 
-  const clickUrl = events[0].url || `https://www.ticketmaster.com/search?q=${encodeURIComponent(category + " " + city)}`;
+  const clickUrl = events[0].url || `https://seatgeek.com/search?search=${encodeURIComponent(category + " " + city)}`;
 
   if (env.DRY_RUN === "true") {
     console.log(`[DRY RUN] New events: ${title}\n${body}`);

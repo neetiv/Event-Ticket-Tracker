@@ -4,7 +4,8 @@ export interface WatchedEvent {
   date: string;
   venue: string;
   city: string;
-  ticketmasterEventId?: string;
+  ticketmasterEventId?: string; // older watches, tracked from Ticketmaster search
+  seatgeekId?: number;          // exact SeatGeek event; price lookups use it directly
   ticketsWanted: number; // 0 = any quantity
   maxPrice: number;
   alertsEnabled: boolean;
@@ -19,6 +20,9 @@ export interface PriceSnapshot {
   maxPrice: number | null;
   currency: string;
   url: string;
+  // What minPrice represents. Missing = the cheapest listing. "average" /
+  // "median" = the source only shared that stat, shown and labeled as such.
+  priceType?: "lowest" | "average" | "median";
 }
 
 export interface CityWatch {
@@ -54,7 +58,7 @@ export interface Account {
 
 export interface Env {
   PRICE_DATA: KVNamespace;
-  TICKETMASTER_API_KEY: string;
+  TICKETMASTER_API_KEY?: string; // unused on main (search is SeatGeek); see ticketmaster-search branch
   NTFY_TOPIC: string;
   NTFY_TOKEN?: string;
   GITHUB_PAT?: string;
@@ -63,6 +67,5 @@ export interface Env {
   SEATGEEK_CLIENT_ID?: string;
   STUBHUB_CLIENT_ID?: string;     // shelved source, see src/sources/stubhub.ts
   STUBHUB_CLIENT_SECRET?: string;
-  OWNER_TOKEN?: string; // account number allowed to toggle the Mac scraper
   DRY_RUN: string;
 }

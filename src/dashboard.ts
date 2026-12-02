@@ -1,8 +1,8 @@
 import { Env, PriceSnapshot, Account, WatchedEvent } from "./types";
-import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked, getMacScraperEnabled, getSourceStatus, SourceStatus } from "./storage";
+import { getWatches, getLatestPrice, getLastCheck, getPriceHistory, getSettings, getScrapeBlocked, getSourceStatus, SourceStatus } from "./storage";
 
-const SOURCES = ["get-in", "seatgeek"];
-const SOURCE_LABELS: Record<string, string> = { "get-in": "Resale Get-In", seatgeek: "SeatGeek" };
+const SOURCES = ["seatgeek"];
+const SOURCE_LABELS: Record<string, string> = { seatgeek: "SeatGeek" };
 
 export async function renderDashboard(env: Env, token: string, account: Account): Promise<Response> {
   const watches = await getWatches(env, token);
@@ -12,8 +12,8 @@ export async function renderDashboard(env: Env, token: string, account: Account)
     watches.map(async (event) => ({ ...event, ...(await loadWatchSources(env, token, event)) }))
   );
 
-  const mac = { enabled: await getMacScraperEnabled(env), isOwner: !!env.OWNER_TOKEN && env.OWNER_TOKEN === token, configured: { seatgeek: !!env.SEATGEEK_CLIENT_ID } };
-  return new Response(buildHtml(watchData, settings, account, mac), {
+  const cfg = { configured: { seatgeek: !!env.SEATGEEK_CLIENT_ID } };
+  return new Response(buildHtml(watchData, settings, account, cfg), {
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
 }
@@ -161,7 +161,7 @@ export function renderRecovery(): string {
 </html>`;
 }
 
-function buildHtml(watchData: any[], settings: any, account: Account, mac: { enabled: boolean; isOwner: boolean; configured: Record<string, boolean> }): string {
+function buildHtml(watchData: any[], settings: any, account: Account, cfg: { configured: Record<string, boolean> }): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -258,19 +258,23 @@ function buildHtml(watchData: any[], settings: any, account: Account, mac: { ena
   <div id="view"></div>
 
   <div class="footer">
-    &#127800; Powered by Ticketmaster Discovery API &middot; Prices may not reflect all resale listings &#127800;
+    &#127800; Powered by the SeatGeek API &middot; Prices may not reflect all resale listings &#127800;
   </div>
 
 <script>
 const WATCHES = ${JSON.stringify(watchData)};
 const SETTINGS = ${JSON.stringify(settings)};
 const ACCOUNT = ${JSON.stringify(account)};
-const MAC = ${JSON.stringify(mac)};
+const CFG = ${JSON.stringify(cfg)};
 const SOURCE_LABELS = ${JSON.stringify(SOURCE_LABELS)};
 // Restored from sessionStorage so actions that reload the page (removing
 // or saving a tracked event, settings changes) keep you on the same tab
 // instead of bouncing back to Explore.
 let activeView = sessionStorage.getItem('activeView') || '_search';
+// Last search (inputs + results), restored when coming back to Explore so
+// you don't have to search again. Kept per browser tab across reloads.
+let lastSearch = null;
+try { lastSearch = JSON.parse(sessionStorage.getItem('lastSearch') || 'null'); } catch(e) {}
 let chart = null;
 
 function init() {
@@ -335,6 +339,13 @@ function renderSearchView(container) {
   document.getElementById('searchBtn').addEventListener('click', doSearch);
   document.getElementById('searchQ').addEventListener('keydown', e => { if (e.key==='Enter') doSearch(); });
   document.getElementById('searchCity').addEventListener('keydown', e => { if (e.key==='Enter') doSearch(); });
+
+  if (lastSearch && lastSearch.results) {
+    document.getElementById('searchQ').value = lastSearch.q || '';
+    document.getElementById('searchCity').value = lastSearch.city || '';
+    document.getElementById('searchCat').value = lastSearch.cat || 'all';
+    renderSearchResults(document.getElementById('searchResults'), lastSearch.results, []);
+  }
 }
 
 async function doSearch() {
@@ -351,7 +362,24 @@ async function doSearch() {
     const res = await fetch(url);
     const data = await res.json();
     if (!data.results?.length) { box.innerHTML = '<div class="empty">No events found. Try different search terms.</div>'; return; }
-    box.innerHTML = '<div class="search-results">'+data.results.map(r => {
+    lastSearch = {q, city, cat, results: data.results};
+    try { sessionStorage.setItem('lastSearch', JSON.stringify(lastSearch)); } catch(e) {}
+    renderSearchResults(box, data.results, []);
+  } catch(e) { box.innerHTML = '<div class="empty">Search failed.</div>'; }
+}
+
+function renderSearchResults(box, shown, hidden) {
+    const more = hidden.length
+      ? '<div style="text-align:center;margin:12px 0"><a href="#" id="showHidden" style="font-size:.82rem">'+
+          (shown.length ? 'Show '+hidden.length+' more' : 'Show '+hidden.length+' result'+(hidden.length===1?'':'s'))+
+          ' not listed on SeatGeek (prices can&rsquo;t be tracked)</a></div>'
+      : '';
+    if (!shown.length) {
+      box.innerHTML = '<div class="empty">None of these events are listed on SeatGeek yet, so their prices can&rsquo;t be tracked.</div>'+more;
+      document.getElementById('showHidden')?.addEventListener('click', ev => { ev.preventDefault(); renderSearchResults(box, hidden, []); });
+      return;
+    }
+    box.innerHTML = '<div class="search-results">'+shown.map(r => {
       const d = r.date ? new Date(r.date).toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : '';
       const price = r.minPrice ? '$'+r.minPrice+(r.maxPrice&&r.maxPrice!==r.minPrice?' – $'+r.maxPrice:'') : '';
       const img = r.imageUrl ? '<img class="si-img" src="'+r.imageUrl+'" alt="">' : '';
@@ -359,7 +387,7 @@ async function doSearch() {
       const genre = r.genre && r.genre !== 'Undefined' ? '<span class="si-genre">'+r.genre+'</span>' : '';
       const cityState = (r.city||'')+(r.state?', '+r.state:'');
       const loc = r.venue+(cityState?'; '+cityState:'');
-      const isTracked = WATCHES.some(w => w.ticketmasterEventId === r.eventId);
+      const isTracked = WATCHES.some(w => (r.seatgeekId && w.seatgeekId === r.seatgeekId) || w.ticketmasterEventId === r.eventId);
       const hasInfo = r.info && r.info.length > 0;
       const infoData = hasInfo ? ' data-info="'+encodeURIComponent(r.info)+'" data-ename="'+encodeURIComponent(r.name)+'"' : '';
       const infoIcon = hasInfo ? ' <span style="font-size:.7em;opacity:.6" title="Click for details">&#8505;&#65039;</span>' : '';
@@ -374,7 +402,7 @@ async function doSearch() {
           ? '<span class="badge badge-on">&#127800; Tracking</span>'
           : '<button class="btn btn-mint btn-sm" data-event="'+encodeURIComponent(JSON.stringify(r))+'">Track</button>')+
       '</div>';
-    }).join('')+'</div>';
+    }).join('')+'</div>'+more;
     box.querySelectorAll('button[data-event]').forEach(btn => {
       btn.addEventListener('click', () => trackEvent(JSON.parse(decodeURIComponent(btn.dataset.event))));
     });
@@ -383,7 +411,7 @@ async function doSearch() {
         showModal(decodeURIComponent(el.dataset.ename), decodeURIComponent(el.dataset.info));
       });
     });
-  } catch(e) { box.innerHTML = '<div class="empty">Search failed.</div>'; }
+    document.getElementById('showHidden')?.addEventListener('click', ev => { ev.preventDefault(); renderSearchResults(box, shown.concat(hidden), []); });
 }
 
 function trackEvent(event) {
@@ -415,11 +443,11 @@ function trackEvent(event) {
       date: event.date || new Date().toISOString(),
       venue: event.venue || '',
       city: (event.city||'')+(event.state?', '+event.state:''),
-      ticketmasterEventId: event.eventId,
+      seatgeekId: event.seatgeekId,
       ticketsWanted: parseQty(document.getElementById('trackQty').value),
       maxPrice: parseInt(document.getElementById('trackPrice').value) || 100,
       alertsEnabled: true,
-      url: event.url || 'https://www.ticketmaster.com/event/'+event.eventId,
+      url: event.url || ('https://seatgeek.com/e/events/'+event.eventId),
     };
     const confirmBtn = document.getElementById('trackConfirm');
     const cancelBtn = document.getElementById('trackCancel');
@@ -454,7 +482,6 @@ function renderTrackedView(container) {
   }
 
   let html = '<h2>&#127800; Your Tracked Events</h2>';
-  if (!MAC.enabled) html += '<div class="card-sub" style="margin-bottom:10px">&#127804; Resale Get-In (ticketdata.com) scraping is paused right now &mdash; SeatGeek prices still update.</div>';
   const si = SETTINGS.scrapeIntervalMinutes || 60;
   WATCHES.forEach((event, idx) => {
     const d = new Date(event.date);
@@ -492,14 +519,18 @@ function renderTrackedView(container) {
         cls = p <= event.maxPrice * 0.85 ? 'green' : p <= event.maxPrice ? 'amber' : p <= event.maxPrice * 1.15 ? 'auburn' : 'red';
         val = '$'+p;
         if (latest.maxPrice && latest.maxPrice !== latest.minPrice) sub = 'Range: $'+latest.minPrice+' – $'+latest.maxPrice;
+        if (latest.priceType === 'average' || latest.priceType === 'median') {
+          val = '~$'+p+' <span style="font-size:.55em;font-weight:500">'+latest.priceType+'</span>';
+          sub = (sub?sub+'<br>':'')+(SOURCE_LABELS[source]||source)+' isn&rsquo;t sharing its lowest price, so this is the '+latest.priceType+' ticket price. The cheapest is likely lower.';
+        }
         // A newer failed check than the price shown: say so, keep the old price.
         if (st && !st.ok && (!data.lastCheck || new Date(st.time) > new Date(data.lastCheck))) sub = (sub?sub+'<br>':'')+'<span style="color:#c45c6e">Latest check: '+esc(st.note||'failed')+'</span>';
-      } else if (source === 'get-in' && !MAC.enabled) {
-        val = 'Paused'; sub = 'Mac scraper is off';
-      } else if (source !== 'get-in' && MAC.configured && MAC.configured[source] === false) {
+      } else if (CFG.configured && CFG.configured[source] === false) {
         val = 'Not set up'; sub = 'API key not configured';
       } else if (st && !st.ok) {
         val = 'No price'; sub = '<span style="color:#c45c6e">'+esc(st.note||'Check failed')+'</span>';
+        // Matched the show but no price shared: send them to the live page.
+        if (st.url && String(st.url).startsWith('https://')) sub += '<br><a href="'+esc(st.url)+'" target="_blank">See live prices on '+(SOURCE_LABELS[source]||source)+' &rarr;</a>';
       } else {
         val = 'Checking&hellip;'; sub = 'First prices on their way';
       }
@@ -536,7 +567,6 @@ function renderTrackedView(container) {
             '</select>'+
           '</span>'+
         '</div>'+
-        (event.scrapeBlocked?'<div class="card-sub" style="color:#c45c6e;margin-bottom:8px">&#9888;&#65039; Resale scraper is currently blocked by the source site’s bot check &mdash; we’ll notify you when it recovers.</div>':'')+
         '<div class="cards">'+cardsHtml+'</div>'+
         '<div class="chart-box"><canvas id="chart-'+idx+'"></canvas></div>'+
         '<div class="panel">'+
@@ -641,8 +671,9 @@ function renderAccordionChart(idx) {
   const colors = {'get-in':'#7a4d9e','seatgeek':'#5a9e8c'};
   for (const [source, data] of Object.entries(event.sources || {})) {
     if (!data.history || data.history.length === 0) continue;
+    const pt = data.latest && data.latest.priceType;
     datasets.push({
-      label: SOURCE_LABELS[source] || source.charAt(0).toUpperCase()+source.slice(1),
+      label: (SOURCE_LABELS[source] || source.charAt(0).toUpperCase()+source.slice(1)) + (pt === 'average' || pt === 'median' ? ' ('+pt+')' : ''),
       data: data.history.filter(h=>h.minPrice!==null).map(h=>({x:h.timestamp,y:h.minPrice})),
       borderColor:colors[source]||'#9b72b0',backgroundColor:(colors[source]||'#9b72b0')+'20',
       borderWidth:2,pointRadius:1.5,tension:0.3,fill:true,
@@ -709,7 +740,7 @@ function renderEventView(container, event) {
 
   container.innerHTML =
     '<div class="info-row"><span class="info-detail">'+event.venue+', '+event.city+' &middot; '+dateStr+' &middot; '+daysLeft+' days &middot; '+qtyLabel(event.ticketsWanted||0)+'</span>'+badge+'</div>'+
-    (event.url?'<div style="margin-bottom:12px"><a href="'+event.url+'" target="_blank" class="btn btn-primary btn-sm">View on Ticketmaster</a></div>':'')+
+    (event.url?'<div style="margin-bottom:12px"><a href="'+event.url+'" target="_blank" class="btn btn-primary btn-sm">View event</a></div>':'')+
     '<div class="cards">'+cardsHtml+'</div>'+
     '<div class="chart-box"><canvas id="priceChart"></canvas></div>'+
     '<div class="panel">'+
@@ -810,7 +841,7 @@ function renderSettingsView(container) {
           '<option value="1440"'+(ac===1440?' selected':'')+'>24 hours</option>'+
         '</select>'+
         '<div class="card-sub" style="margin-top:4px">How long to wait before re-alerting on the same event+source while it stays under target. Manually clicking Scrape Prices always notifies regardless of cooldown.</div></div>'+
-      '<div class="form-group" style="margin-bottom:12px"><label>Resale Scrape Interval</label>'+
+      '<div class="form-group" style="margin-bottom:12px"><label>Price Check Interval</label>'+
         '<select id="sScrapeInterval">'+
           '<option value="15"'+(si===15?' selected':'')+'>Every 15 minutes</option>'+
           '<option value="30"'+(si===30?' selected':'')+'>Every 30 minutes</option>'+
@@ -819,7 +850,7 @@ function renderSettingsView(container) {
           '<option value="240"'+(si===240?' selected':'')+'>Every 4 hours</option>'+
           '<option value="360"'+(si===360?' selected':'')+'>Every 6 hours</option>'+
         '</select>'+
-        '<div class="card-sub" style="margin-top:4px">GitHub Actions checks every 15 min and skips runs that are not due yet. Increase frequency as event date gets closer.</div></div>'+
+        '<div class="card-sub" style="margin-top:4px">How often SeatGeek prices are checked for your events. Increase frequency as the event date gets closer.</div></div>'+
       '<button class="btn btn-primary" id="saveSettings">Save Settings</button>'+
     '</div>'+
     '<h2>&#127800; New Event Alerts</h2>'+
@@ -840,14 +871,6 @@ function renderSettingsView(container) {
     '</div>'+
     '<h2>&#127800; Tracked Events</h2>'+
     '<div class="panel" id="watchList"></div>'+
-    (MAC.isOwner ?
-      '<h2>&#127800; Mac Scraper</h2>'+
-      '<div class="panel">'+
-        '<div class="form-group" style="margin-bottom:10px"><label>ticketdata.com scraper (runs on your Mac)</label>'+
-          '<select id="sMacScraper"><option value="true"'+(MAC.enabled?' selected':'')+'>On &mdash; keep my Mac awake and scrape</option><option value="false"'+(!MAC.enabled?' selected':'')+'>Off &mdash; let my Mac sleep</option></select>'+
-          '<div class="card-sub" style="margin-top:4px">This scraper reads <strong>ticketdata.com</strong>, which compares get-in prices across every major resale site, so it gives the most accurate &ldquo;cheapest ticket anywhere&rdquo; price. It needs a real computer to get past the site&rsquo;s bot check, so it runs on your Mac: <strong>while this is on, your Mac stays awake</strong> so it can scrape on schedule. Turn it off to let your Mac sleep &mdash; SeatGeek prices keep updating from the cloud either way. Applies to every account; your Mac picks up the change within a minute.</div></div>'+
-        '<span id="macStatus" style="font-size:.82rem;color:#8a7699"></span>'+
-      '</div>' : '')+
     '<h2>&#127800; Manual Actions</h2>'+
     '<div class="panel"><button class="btn btn-primary" id="manualCheck">&#127804; Scrape All Prices</button> <span id="checkStatus" style="font-size:.82rem;color:#8a7699"></span></div>'+
     '<h2>&#127800; Notification Log</h2>'+
@@ -904,14 +927,6 @@ function renderSettingsView(container) {
     location.reload();
   });
 
-  const macSel = document.getElementById('sMacScraper');
-  if (macSel) macSel.addEventListener('change', async () => {
-    const status = document.getElementById('macStatus');
-    status.textContent = 'Saving...';
-    const res = await fetch('/api/mac-scraper', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled: macSel.value === 'true'})});
-    status.textContent = res.ok ? 'Saved.' : 'Failed to save.';
-    if (res.ok) MAC.enabled = macSel.value === 'true';
-  });
   document.getElementById('copyLink').addEventListener('click', () => {
     const input = document.getElementById('acctLink');
     input.select();
@@ -971,9 +986,8 @@ function renderSettingsView(container) {
 }
 
 // =============== UTILS ===============
-// After Scrape Prices: SeatGeek results come back in the response
-// itself, so show them immediately. If the Mac scraper was kicked off too,
-// watch for its results to land instead of waiting out a fixed countdown.
+// After Scrape Prices: SeatGeek results come back in the response itself,
+// so show them immediately, then refresh the cards in place.
 function handleScrapeResponse(data, statusEl, slug, since) {
   const api = (data.api || []).filter(r => !slug || r.slug === slug);
   let summary = '';
@@ -982,8 +996,7 @@ function handleScrapeResponse(data, statusEl, slug, since) {
   } else if (api.length) {
     summary = 'SeatGeek: '+api.filter(r => r.price!=null).length+'/'+api.length+' prices found';
   }
-  const note = data.mac === 'error' ? 'Resale Get-In: could not start Mac scraper' : data.mac === 'off' ? 'Resale Get-In: Mac scraper off' : data.mac === 'running' ? 'Resale Get-In: scraping on Mac…' : '';
-  statusEl.textContent = [summary, note].filter(Boolean).join(' · ');
+  statusEl.textContent = summary;
   (slug ? [slug] : WATCHES.map(w => w.slug)).forEach(sl => watchUntilReported(sl, since));
 }
 
@@ -1019,20 +1032,19 @@ function rerenderTracked() {
   window.scrollTo(0, y);
 }
 
-// A source is still pending if it should report (configured / Mac on) but
+// A source is still pending if it's configured but
 // hasn't checked in since \`since\`.
 function isPending(w, source, since) {
-  if (source === 'get-in' && !MAC.enabled) return false;
-  if (source !== 'get-in' && MAC.configured && MAC.configured[source] === false) return false;
+  if (CFG.configured && CFG.configured[source] === false) return false;
   const d = (w.sources || {})[source];
   const t = Math.max(d && d.lastCheck ? new Date(d.lastCheck).getTime() : 0, d && d.status ? new Date(d.status.time).getTime() : 0);
   return t < since - 2000;
 }
 
-// Polls one watch until every source has reported since \`since\`, or time
-// runs out (longer when the Mac scraper is on — it's the slow one).
+// Polls one watch until every source has reported since \`since\`, or a
+// minute passes.
 function watchUntilReported(slug, since) {
-  const deadline = Date.now() + (MAC.enabled ? 4*60*1000 : 60*1000);
+  const deadline = Date.now() + 60*1000;
   const tick = async () => {
     await refreshSources(slug);
     const w = WATCHES.find(x => x.slug === slug);
