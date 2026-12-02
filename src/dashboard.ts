@@ -271,6 +271,10 @@ const SOURCE_LABELS = ${JSON.stringify(SOURCE_LABELS)};
 // or saving a tracked event, settings changes) keep you on the same tab
 // instead of bouncing back to Explore.
 let activeView = sessionStorage.getItem('activeView') || '_search';
+// Last search (inputs + results), restored when coming back to Explore so
+// you don't have to search again. Kept per browser tab across reloads.
+let lastSearch = null;
+try { lastSearch = JSON.parse(sessionStorage.getItem('lastSearch') || 'null'); } catch(e) {}
 let chart = null;
 
 function init() {
@@ -335,6 +339,13 @@ function renderSearchView(container) {
   document.getElementById('searchBtn').addEventListener('click', doSearch);
   document.getElementById('searchQ').addEventListener('keydown', e => { if (e.key==='Enter') doSearch(); });
   document.getElementById('searchCity').addEventListener('keydown', e => { if (e.key==='Enter') doSearch(); });
+
+  if (lastSearch && lastSearch.results) {
+    document.getElementById('searchQ').value = lastSearch.q || '';
+    document.getElementById('searchCity').value = lastSearch.city || '';
+    document.getElementById('searchCat').value = lastSearch.cat || 'all';
+    renderSearchResults(document.getElementById('searchResults'), lastSearch.results, []);
+  }
 }
 
 async function doSearch() {
@@ -351,6 +362,8 @@ async function doSearch() {
     const res = await fetch(url);
     const data = await res.json();
     if (!data.results?.length) { box.innerHTML = '<div class="empty">No events found. Try different search terms.</div>'; return; }
+    lastSearch = {q, city, cat, results: data.results};
+    try { sessionStorage.setItem('lastSearch', JSON.stringify(lastSearch)); } catch(e) {}
     renderSearchResults(box, data.results, []);
   } catch(e) { box.innerHTML = '<div class="empty">Search failed.</div>'; }
 }
