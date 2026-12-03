@@ -24,14 +24,15 @@ export async function checkAndAlert(
 
   const settings = await getSettings(env, token);
 
-  // Only alert when there's actually something new to say — the price
-  // changed since the last alert, not just "still qualifies." This is what
-  // keeps ntfy call volume proportional to real price movement instead of
-  // scaling with scrape frequency × how long a price happens to sit under
-  // target. Not affected by bypassCooldown — a manual recheck that finds
-  // the exact same price still has nothing new to report.
-  const lastPrice = await getLastAlertPrice(env, token, event.slug, snapshot.source);
-  if (lastPrice !== null && lastPrice === snapshot.minPrice) return;
+  // Background checks only alert when there's something new to say: the
+  // price changed since the last alert, not just "still qualifies." That
+  // keeps alert volume proportional to real price movement instead of
+  // scaling with check frequency. A manual check (Scrape Prices, or
+  // changing the max price/quantity) always notifies when under target.
+  if (!bypassCooldown) {
+    const lastPrice = await getLastAlertPrice(env, token, event.slug, snapshot.source);
+    if (lastPrice !== null && lastPrice === snapshot.minPrice) return;
+  }
 
   // 0/unset = notify on every price change. Only suppress repeats if
   // the user has explicitly set a cooldown window, and never suppress a

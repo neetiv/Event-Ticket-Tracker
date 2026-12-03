@@ -4,3 +4,7 @@ SEATGEEK_CLIENT_ID=PASTE_YOUR_CLIENT_ID
 SCRAPER_SECRET=local-demo-secret
 LOCAL_SCRAPER=true
 DRY_RUN=true
+
+# Real alert emails locally: paste your Resend API key below, uncomment it,
+# and set DRY_RUN=false. With DRY_RUN=true alerts only print in the terminal.
+# RESEND_API_KEY=
