@@ -27,9 +27,11 @@ interface SeatGeekEvent {
 }
 
 // found → a price; otherwise a human-readable reason shown on the card.
+// performer: the show's headliner, when SeatGeek found it; used to fill in
+// watches that were tracked without one (the scraper builds URLs from it).
 export type SeatGeekResult =
-  | { price: number; url: string; priceType: "lowest" | "average" | "median" }
-  | { price: null; note: string; url?: string };
+  | { price: number; url: string; priceType: "lowest" | "average" | "median"; performer?: string }
+  | { price: null; note: string; url?: string; performer?: string };
 
 function norm(s: string): string {
   return (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -80,15 +82,17 @@ async function search(params: Record<string, string>, clientId: string): Promise
 
 async function priceResult(e: SeatGeekEvent): Promise<SeatGeekResult> {
   const p = bestPrice(e);
+  const performer = e.performers?.[0]?.name || undefined;
   if (!p) {
     console.log(`SeatGeek event ${e.id} has no price; stats=${JSON.stringify(e.stats)}`);
     return {
       price: null,
       note: `Found the show on SeatGeek, but its API isn't sharing a price for it (stats sent: ${filledStats(e)})`,
       url: e.url,
+      performer,
     };
   }
-  return { price: Math.round(p.value), url: e.url, priceType: p.type };
+  return { price: Math.round(p.value), url: e.url, priceType: p.type, performer };
 }
 
 export async function fetchSeatGeekPrice(watch: WatchedEvent, clientId: string): Promise<SeatGeekResult> {

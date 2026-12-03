@@ -1,7 +1,7 @@
 import { Env, WatchedEvent } from "./types";
 import { fetchSeatGeekPrice, searchSeatGeekEvents } from "./sources/seatgeek";
 import {
-  savePrice, getWatches, addWatch, removeWatch, getSettings, saveSettings,
+  savePrice, getWatches, saveWatches, addWatch, removeWatch, getSettings, saveSettings,
   getLastApiPollTime, setLastApiPollTime, setSourceStatus, getNtfyLog,
   getLastScrapeTime, setLastScrapeTime, getScrapeBlocked, setScrapeBlocked,
   setScrapeRequested, getScrapeRequested, clearScrapeRequested,
@@ -103,10 +103,18 @@ async function checkNewEvents(env: Env, token: string): Promise<void> {
 // edited watch): skip the interval check and bypass the alert cooldown.
 type ApiPollResult = { slug: string; source: string; price: number | null };
 
+async function setWatchPerformer(env: Env, token: string, slug: string, performer: string): Promise<void> {
+  const watches = await getWatches(env, token);
+  const w = watches.find((e) => e.slug === slug);
+  if (!w || w.performer) return;
+  w.performer = performer;
+  await saveWatches(env, token, watches);
+}
+
 async function pollApiSources(env: Env, token: string, manual: boolean): Promise<ApiPollResult[]> {
   const results: ApiPollResult[] = [];
   // Each source is skipped unless its credentials are configured.
-  const sources: { name: string; fetch: (w: WatchedEvent) => Promise<{ price: number; url: string; priceType?: "lowest" | "average" | "median" } | { price: null; note: string; url?: string }> }[] = [];
+  const sources: { name: string; fetch: (w: WatchedEvent) => Promise<{ price: number; url: string; priceType?: "lowest" | "average" | "median"; performer?: string } | { price: null; note: string; url?: string; performer?: string }> }[] = [];
   if (env.SEATGEEK_CLIENT_ID) sources.push({ name: "seatgeek", fetch: (w) => fetchSeatGeekPrice(w, env.SEATGEEK_CLIENT_ID!) });
   // StubHub (src/sources/stubhub.ts) is shelved for now — was unreliable.
   // To re-enable, import fetchStubHubPrice and push { name: "stubhub", ... } here.
@@ -122,6 +130,9 @@ async function pollApiSources(env: Env, token: string, manual: boolean): Promise
     try {
       const found = await src.fetch(w);
       results.push({ slug: w.slug, source: src.name, price: found.price });
+      // Older watches have no headliner saved; fill it in so the scraper
+      // can go straight to the headliner's ticketdata page.
+      if (!w.performer && found.performer) await setWatchPerformer(env, token, w.slug, found.performer);
       if (found.price === null) {
         await setSourceStatus(env, token, w.slug, src.name, { time: new Date().toISOString(), ok: false, note: found.note, url: found.url });
         continue;
