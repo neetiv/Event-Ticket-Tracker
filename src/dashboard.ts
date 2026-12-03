@@ -458,6 +458,7 @@ function trackEvent(event) {
       venue: event.venue || '',
       city: (event.city||'')+(event.state?', '+event.state:''),
       seatgeekId: event.seatgeekId,
+      performer: event.performer || undefined,
       ticketsWanted: parseQty(document.getElementById('trackQty').value),
       maxPrice: parseInt(document.getElementById('trackPrice').value) || 100,
       alertsEnabled: true,

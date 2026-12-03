@@ -25,18 +25,34 @@ const LOOP = process.env.LOOP === "1";
 const POLL_SECONDS = Number(process.env.POLL_SECONDS || 5);
 
 // "Ariana Grande - The Eternal Sunshine Tour" → "ariana-grande"
+function slugify(s) {
+  return s.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim().replace(/\s+/g, "-");
+}
+
 function toPerformerSlug(name) {
-  const base = name.split(/\s*[-–:]\s*/)[0].trim();
-  return base.toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, "-");
+  return slugify(name.split(/\s*[-–:]\s*/)[0]);
+}
+
+// Event titles often carry openers or tour names ("Olivia Rodrigo with
+// Devon Again", "X (18+)", "X featuring Y"); ticketdata's performer page is
+// just the headliner.
+function headlinerSlug(name) {
+  const base = name
+    .replace(/\(.*?\)/g, " ")
+    .split(/\s+(?:with|w\/|feat\.?|featuring|ft\.?|special guests?|presents)\s+/i)[0]
+    .split(/\s*[-–:|]\s*/)[0];
+  return slugify(base);
 }
 
 async function scrapeFromPerformerPage(page, watch) {
   const slugVariants = [
+    ...(watch.performer ? [slugify(watch.performer)] : []),
+    headlinerSlug(watch.name),
     toPerformerSlug(watch.name),
     watch.name.toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, "-").slice(0, 60),
   ];
 
-  for (const slug of [...new Set(slugVariants)]) {
+  for (const slug of [...new Set(slugVariants.filter(Boolean))]) {
     const url = `https://www.ticketdata.com/performer/${slug}`;
     console.log(`  Trying: ${url}`);
     try {
@@ -92,7 +108,13 @@ async function scrapeFromPerformerPage(page, watch) {
         if (score > bestScore) { bestScore = score; best = row; }
       }
 
-      const chosen = best || rows[0];
+      // Needs at least the date or the venue to line up; otherwise this
+      // page's prices are for some other show, not this one.
+      if (bestScore < 3) {
+        console.log(`  No row matches this show's date or venue (best score ${bestScore})`);
+        continue;
+      }
+      const chosen = best;
       console.log(`  Best match (score ${bestScore}): ${chosen.href}`);
       console.log(`  Row text: ${chosen.text.slice(0, 120)}`);
       console.log(`  Price: $${chosen.price}`);

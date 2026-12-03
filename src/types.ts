@@ -6,6 +6,7 @@ export interface WatchedEvent {
   city: string;
   ticketmasterEventId?: string; // older watches, tracked from Ticketmaster search
   seatgeekId?: number;          // exact SeatGeek event; price lookups use it directly
+  performer?: string;           // headliner (e.g. "Olivia Rodrigo"); the scraper builds ticketdata URLs from it
   ticketsWanted: number; // 0 = any quantity
   maxPrice: number;
   alertsEnabled: boolean;

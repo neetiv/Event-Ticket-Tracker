@@ -158,6 +158,7 @@ export interface SearchResult {
   name: string;
   eventId: string; // SeatGeek event id, as a string
   seatgeekId: number;
+  performer: string | null; // headliner, without openers ("with Devon Again")
   date: string;
   venue: string;
   city: string;
@@ -220,6 +221,7 @@ export async function searchSeatGeekEvents(
         name: e.title,
         eventId: String(e.id),
         seatgeekId: e.id,
+        performer: perf?.name || null,
         date: e.datetime_utc ? e.datetime_utc + "Z" : "",
         venue: e.venue?.name || "Unknown",
         city: e.venue?.city || "",
