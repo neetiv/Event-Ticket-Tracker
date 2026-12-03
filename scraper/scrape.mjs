@@ -295,13 +295,15 @@ async function loop() {
         const due = upcoming.filter((w) => !w.requested && w.dueForScrape);
         if (requested.length) {
           console.log(`\n▶ Scrape requested for ${requested.length} event(s)`);
-          await scrapeWatches(requested, true);
+          // Clear the request before scraping, not after: if the user changes
+          // a max price mid-run, that sets a fresh request we pick up next.
           const tokens = [...new Set(requested.map((w) => w.token))];
           await fetch(`${WORKER_URL}/api/scraper/ack`, {
             method: "POST",
             headers: { "Content-Type": "application/json", ...AUTH_HEADERS },
             body: JSON.stringify({ tokens }),
           });
+          await scrapeWatches(requested, true);
         } else if (due.length) {
           console.log(`\n▶ ${due.length} event(s) due by schedule`);
           await scrapeWatches(due, false);
